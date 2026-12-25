@@ -15,6 +15,7 @@ from typing import Callable, Dict, List
 
 from langchain_core.messages import AIMessage
 
+from ..checkpoint import save_checkpoint
 from ..prompt_loader import load_prompt
 from ..schemas import Document
 from ..state import DeepResearchState
@@ -222,7 +223,7 @@ def make_finalize_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
             )
         )
 
-        return {
+        out = {
             "final_answer": answer_text,
             "needs_followup": need_followup,
             "research_gaps": new_gaps,
@@ -230,5 +231,7 @@ def make_finalize_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
             "iteration": iteration + 1,
             "messages": [progress, AIMessage(content=answer_text)],
         }
+        save_checkpoint(f"04_r{iteration + 1}_after_finalize", {**dict(state), **out})
+        return out
 
     return finalize

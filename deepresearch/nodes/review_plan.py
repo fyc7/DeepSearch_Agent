@@ -16,6 +16,7 @@ from typing import Callable, Dict, List
 
 from langchain_core.messages import AIMessage
 
+from ..checkpoint import save_checkpoint
 from ..prompt_loader import load_prompt
 from ..state import DeepResearchState
 
@@ -57,6 +58,15 @@ def _dedup_strings(values: List[str]) -> List[str]:
 
 def make_review_plan_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
     async def review_plan(state: DeepResearchState) -> DeepResearchState:
+        if (
+            state.get("resumed_from_checkpoint")
+            and state.get("plan_review")
+            and str(state.get("resume_rerun_from", "")).lower() not in ("parse_claims", "review_plan")
+        ):
+            print("\n================ [第 2 站 · 执行前审查 review_plan] ================")
+            print("  ⏭️ 断点恢复：沿用存档审查策略与各步专属评分表（0 Token 跳过）")
+            return {}
+
         print("\n================ [第 2 站 · 执行前审查 review_plan] ================")
 
         question = str(state.get("question", "")).strip()
@@ -164,11 +174,13 @@ def make_review_plan_node(llm) -> Callable[[DeepResearchState], DeepResearchStat
             )
         )
 
-        return {
+        out = {
             "research_brief": updated_brief,
             "parallel_groups": updated_groups,
             "plan_review": plan_review,
             "messages": [msg],
         }
+        save_checkpoint("02_after_review_plan", {**dict(state), **out})
+        return out
 
     return review_plan

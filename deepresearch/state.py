@@ -51,3 +51,7 @@ class DeepResearchState(TypedDict, total=False):
     # 循环控制
     iteration: int
     max_iterations: int
+
+    # 断点恢复元信息（用于测试时跳过已验证通过的前序阶段）
+    resumed_from_checkpoint: str
+    resume_rerun_from: str

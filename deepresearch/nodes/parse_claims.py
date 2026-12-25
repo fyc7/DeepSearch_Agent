@@ -16,6 +16,7 @@ from typing import Callable, Dict, List, Set
 
 from langchain_core.messages import AIMessage, BaseMessage
 
+from ..checkpoint import save_checkpoint
 from ..state import DeepResearchState
 from ..plan_tips import get_plan_tips, format_tips_for_prompt
 from ..prompt_loader import load_prompt
@@ -147,6 +148,15 @@ SUBTASK_PLAN_PROMPT = load_prompt("parse_claims.yaml", "subtask_plan_prompt")
 
 def make_parse_claims_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
     async def parse_claims(state: DeepResearchState) -> DeepResearchState:
+        if (
+            state.get("resumed_from_checkpoint")
+            and state.get("subtasks")
+            and str(state.get("resume_rerun_from", "")).lower() != "parse_claims"
+        ):
+            print("\n================ [第 1 站 · 问题拆解 parse_claims] ================")
+            print(f"  ⏭️ 断点恢复：沿用存档拆解结果（{len(state.get('subtasks', []))} 个子任务，0 Token 跳过）")
+            return {}
+
         print("\n================ [第 1 站 · 问题拆解 parse_claims] ================")
         question = state.get("question") or _extract_last_user_question(state.get("messages", []))
 
@@ -238,7 +248,7 @@ def make_parse_claims_node(llm) -> Callable[[DeepResearchState], DeepResearchSta
                     f"查询将在执行阶段根据上下文动态生成。"
         )
 
-        return {
+        out = {
             "question": question,
             "research_brief": brief,
             "plan_review": {},
@@ -258,5 +268,7 @@ def make_parse_claims_node(llm) -> Callable[[DeepResearchState], DeepResearchSta
             "max_iterations": int(state.get("max_iterations", 4)),
             "messages": [progress_msg],
         }
+        save_checkpoint("01_after_parse_claims", out)
+        return out
 
     return parse_claims

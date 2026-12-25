@@ -1,26 +1,52 @@
-# run_one.py
+# run_one_eval.py
 # -*- coding: utf-8 -*-
+import argparse
 import asyncio
-import json
+import os
+from pathlib import Path
 
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.store.memory import InMemoryStore
 
+from deepresearch.checkpoint import load_checkpoint
 from deepresearch.config import create_llm, create_flash_llm, enable_langsmith_tracing_from_env
 from deepresearch.graph import build_deepresearch_graph
 from deepresearch.tools.search_tool import build_searcher
 from deepresearch.tools.fetch_tool import build_fetcher
 
 
-TEST = {"id": 1, 
+TEST = {"id": 1,
         "question": "一位物理学领域的学者为一种经典棋盘游戏设计的评分系统，后来被一家北美游戏公司广泛应用于其一款多人在线战术竞技游戏中。这家公司的母公司是一家亚洲科技巨头，该巨头在21世纪10年代完成了对前者的全资收购，并涉足量子计算等前沿科技领域。在这家北美公司开发的另一款第一人称射击游戏中，有一件适合近距离作战的武器，其名称与上述亚洲巨头代理发行的一款格斗手游中的一名在登场角色中年龄偏大的武术教官角色相同。这款格斗手游的名字是什么？"
         }
-# 一位物理学领域的学者为一种经典棋盘游戏设计的评分系统，后来被一家北美游戏公司广泛应用于其一款多人在线战术竞技游戏中。这家公司的母公司是一家亚洲科技巨头，该巨头在21世纪10年代完成了对前者的全资收购，并涉足量子计算等前沿科技领域。在这家北美公司开发的另一款第一人称射击游戏中，有一件适合近距离作战的武器，其名称与上述亚洲巨头代理发行的一款格斗手游中的一名在登场角色中年龄偏大的武术教官角色相同。这款格斗手游的名字是什么？
-# 有一位 20 世纪 70 年代出生的欧洲编剧兼作家，其哥哥和妻子均为导演。他的哥哥曾依据他创作的短篇小说拍摄了分为两条叙事线展开的电影。而他与妻子共同创作并编剧了多部电视剧。请问，在 2024 年夫妻二人共同创作的电视剧的中文译名叫什么？不要加任何标点符号。
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="DeepSearch_Agent 单题评估入口（支持步骤级断点续跑）")
+    parser.add_argument(
+        "--resume",
+        default=os.getenv("DEEPRESEARCH_RESUME_FROM", "").strip(),
+        help="断点 JSON 文件路径（跳过已完成的前序节点与子任务，节省 Token 和时间）",
+    )
+    parser.add_argument(
+        "--rerun-from",
+        default=os.getenv("DEEPRESEARCH_RERUN_FROM", "").strip(),
+        help="从指定步骤重新运行（如 ST3 / ST4 / review_plan / finalize），自动保留该步之前的全部成果",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        default=os.getenv("DEEPRESEARCH_CHECKPOINT_DIR", "").strip(),
+        help="断点保存目录（默认 .checkpoints/default）",
+    )
+    return parser.parse_args()
+
+
 async def main():
-    # # 启用 LangSmith tracing（如果环境变量配置了）
-    # enable_langsmith_tracing_from_env()
+    args = parse_args()
+    if args.checkpoint_dir:
+        os.environ["DEEPRESEARCH_CHECKPOINT_DIR"] = args.checkpoint_dir
+    elif not os.getenv("DEEPRESEARCH_CHECKPOINT_DIR", "").strip():
+        os.environ["DEEPRESEARCH_CHECKPOINT_DIR"] = str(Path(__file__).resolve().parent / ".checkpoints" / "default")
 
     # 1) 初始化：LLM + 工具 + 图
     llm = create_llm()
@@ -29,19 +55,20 @@ async def main():
     fetcher = build_fetcher()
 
     graph_builder = build_deepresearch_graph(llm, searcher, fetcher, flash_llm=flash_llm)
-
-    # baseline：先用内存 checkpoint/store
     graph = graph_builder.compile(checkpointer=MemorySaver(), store=InMemoryStore())
 
-    # 2) 组装输入
-    question = TEST["question"]
-    msgs = [HumanMessage(content=question)]
+    # 2) 组装输入（支持从断点 JSON 恢复，直接跳过已验证通过的前序步骤）
+    if args.resume:
+        print(f"\n🔄 从断点恢复运行：{args.resume}" + (f"（重跑起点：{args.rerun_from}）" if args.rerun_from else ""))
+        initial_state = load_checkpoint(args.resume, rerun_from=args.rerun_from or None)
+    else:
+        question = TEST["question"]
+        initial_state = {"messages": [HumanMessage(content=question)]}
 
-    # thread_id 用于 checkpoint
     config = {"configurable": {"thread_id": f"test-{TEST['id']}"}}
 
     # 3) 跑图
-    result_state = await graph.ainvoke({"messages": msgs}, config=config)
+    result_state = await graph.ainvoke(initial_state, config=config)
 
     # 4) 打印人类友好的最终汇总报告
     print("\n" + "=" * 62)
@@ -78,8 +105,6 @@ async def main():
     if len(docs) > 15:
         print(f"  ... 其余 {len(docs) - 15} 篇略")
     print("=" * 62)
-
-
 
 
 if __name__ == "__main__":

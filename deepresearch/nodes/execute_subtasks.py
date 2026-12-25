@@ -31,6 +31,7 @@ from ..state import DeepResearchState
 from .query_optimize import _reflect_and_expand
 from ..tools.compress import compress_doc
 from ..memory import ExecutionMemory, StepRecord, generate_group_summary
+from ..checkpoint import save_checkpoint
 from ..context_manager import build_task_packet, build_candidate_packet
 
 
@@ -1173,6 +1174,14 @@ def make_execute_subtasks_node(
     """
 
     async def execute_subtasks(state: DeepResearchState) -> DeepResearchState:
+        if (
+            state.get("resumed_from_checkpoint")
+            and str(state.get("resume_rerun_from", "")).lower() == "finalize"
+        ):
+            print("\n================ [第 3 站 · 分层执行与核验 execute_subtasks] ================")
+            print("  ⏭️ 断点恢复：目标为重跑第 4 站终审，跳过第 3 站全部子任务（0 Token）")
+            return {}
+
         print("\n================ [第 3 站 · 分层执行与核验 execute_subtasks] ================")
 
         _flash = flash_llm or llm
@@ -1235,6 +1244,8 @@ def make_execute_subtasks_node(
             print(f"\n  ══ 第 {gi + 1}/{len(parallel_groups)} 层（{mode_tag}）：{', '.join(group)} ══")
 
             # 构建子任务执行闭包
+            ran_in_group: List[str] = []
+
             async def _run_subtask(st_id: str, _gi: int = gi):
                 st = subtask_map.get(st_id)
                 if not st:
@@ -1250,6 +1261,7 @@ def make_execute_subtasks_node(
                     print(f"  ⏭️ [{st_id}] 成果本已有记录，增量跳过不重跑。")
                     return st_id, [], [], subtask_findings[st_id], task_packets.get(st_id, {}), worker_artifacts.get(st_id, {})
 
+                ran_in_group.append(st_id)
                 return await _process_one_subtask(
                     subtask=st,
                     question=question,
@@ -1282,9 +1294,9 @@ def make_execute_subtasks_node(
                     if getattr(d, "url", None):
                         existing_urls.add(d.url)
 
-            # ── 组间推理链摘要（LLM 压缩） ──
+            # ── 组间推理链摘要（LLM 压缩；若本层全跳过且已有存档摘要则不再重复花 Token）──
             group_records = [memory.steps[sid] for sid in group if sid in memory.steps]
-            if group_records:
+            if group_records and (ran_in_group or gi not in memory.group_summaries):
                 group_summary = await generate_group_summary(
                     flash_llm=_flash,
                     question=question,
@@ -1293,6 +1305,24 @@ def make_execute_subtasks_node(
                 memory.set_group_summary(gi, group_summary)
                 print(f"\n  📝 第 {gi + 1} 层压缩摘要（group_summary）：")
                 print(f"     {group_summary[:260]}")
+
+            # ── 步骤级断点存档：每跑完新的一层立即存盘，支持随时从下一步 0 Token 续跑 ──
+            if ran_in_group:
+                cur_iter = int(state.get("iteration", 0)) + 1
+                step_tag = "_".join(ran_in_group)
+                dedup_hist_now = list(dict.fromkeys(q for q in (query_history + all_used_queries) if q))
+                save_checkpoint(
+                    f"03_r{cur_iter}_after_{step_tag}",
+                    {
+                        **dict(state),
+                        "documents": existing_docs + all_new_docs,
+                        "subtask_findings": subtask_findings,
+                        "query_history": dedup_hist_now,
+                        "execution_memory": memory.to_dict(),
+                        "task_packets": task_packets,
+                        "worker_artifacts": worker_artifacts,
+                    },
+                )
 
         # ── 更新 query_history ──
         query_history.extend(all_used_queries)
