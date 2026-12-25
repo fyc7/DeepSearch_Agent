@@ -1,282 +1,209 @@
-# Tianchi DeepResearch Agent
+# DeepSearch Agent
 
-基于 LangGraph 的 **OAgents 风格子任务拆解 + 级联推理** Deep Research 代理实现：
+基于 LangGraph 的 **子任务 DAG 拆解 + 执行前审查 + 分层并行核验 + 增量重规划** Deep Research 代理实现。
 
+> 本文档已按当前代码实现（基线提交 `a66f170`）同步更新，覆盖真实 5 节点主流程、已接入能力与未接入模块边界。
+
+```text
+START -> parse_claims -> review_plan -> execute_subtasks -> finalize -> replan
+                                               ▲                           │
+                                               └── (needs_followup & <max) ┘
+                                                                           └── (otherwise) -> END
 ```
-START -> parse_claims(subtask planning) -> execute_subtasks -> finalize -> (execute_subtasks | END)
-```
 
-核心思路：将复杂多跳问题拆解为带依赖关系的子任务，按拓扑序分层并行执行，后序子任务注入前序 findings 实现级联推理。
+核心思路：将复杂多跳问题拆成带依赖关系（`depends_on`）的子任务 DAG，执行前先审查风险与约束，再按拓扑序分层并行推进；后序子任务通过压缩任务包与执行记忆接入前序结果，并对每个候选答案发起独立分支的二次检索核验。
 
 ---
 
-## 1. 当前能力
+## 1. 当前已接入主流程的核心能力
 
-- **子任务拆解**：自动将复杂问题拆分为 2~5 个子任务，标注依赖关系（`depends_on`）
-- **分层并行执行**：按拓扑序计算 `parallel_groups`，同层 `asyncio.gather` 并行，跨层级联
-- **两阶段查询优化**：Batch Reflection（识别 4 类问题并重写/拆分）+ Parallel Rollout（多样化变体扩展）
-- **双模型架构**：主模型（`qwen3.5-plus`）用于规划和综合，轻量模型（`qwen3.5-flash`）用于查询优化和信息抽取
-- **增量 followup**：finalize 判断证据不足时，保留已完成子任务 findings，仅新增 gap 子任务定向补查
-- **多源搜索聚合**：支持 Serper / 阿里云 IQS / DuckDuckGo / Wikipedia / Bocha
-- **抓取后端可切换**：SimpleFetcher / JinaReaderFetcher / HybridFetcher
-
----
-
-## 2. 流程架构
-
-主图定义在 [deepresearch/graph.py](deepresearch/graph.py)，3 节点流程：
-
-```
-START -> parse_claims -> execute_subtasks -> finalize
-                                               |
-                              (needs_followup) ↓ (done)
-                           execute_subtasks    END
-```
-
-### 2.1 parse_claims — 子任务规划
-
-文件：[deepresearch/nodes/parse_claims.py](deepresearch/nodes/parse_claims.py)
-
-- 输入问题，生成 `research_brief`（目标、答案格式、关键实体、约束条件）
-- 将问题拆解为多个 `subtasks`，每个子任务包含：
-  - `id`：唯一标识（如 ST1, ST2）
-  - `title`：子任务标题
-  - `reason`：为什么需要这个子任务
-  - `queries`：2~4 条初始搜索查询（短查询，每条聚焦一个实体/概念）
-  - `depends_on`：前置依赖子任务 ID 列表
-- 通过 `_compute_parallel_groups()` 拓扑排序，计算可并行执行的分组
-- 注入 `plan_tips`（基于问题关键词匹配的经验规则）
-
-**查询编写规则**（防止混合检索）：
-- 每条查询只检索一个实体/概念
-- 依赖子任务的 queries 写成"单侧检索"形式
-- 覆盖中英双语，3~8 词短查询
-
-### 2.2 execute_subtasks — 子任务执行
-
-文件：[deepresearch/nodes/execute_subtasks.py](deepresearch/nodes/execute_subtasks.py)
-
-按 `parallel_groups` 分层执行，每个子任务内部走完整流程：
-
-```
-query_optimize → search → fetch → extract_findings
-```
-
-**子任务内部流程详解：**
-
-1. **依赖注入**：收集前序子任务的 `findings`，构建 `deps_context`
-2. **查询细化**（有依赖时）：通过 `DEPS_QUERY_REFINE_PROMPT` 用前序 findings 中的具体实体替换泛化描述
-3. **Batch Reflection**：一次 LLM 调用评估所有查询，识别 4 类问题：
-   - 信息歧义 → 扩展或去除歧义
-   - 语义歧义 → 基于上下文消歧
-   - 复杂需求 → **拆分为多条单目标查询**（`|` 分隔符）
-   - 过度具体 → 放宽范围
-4. **Parallel Rollout**：每条 reflected 查询并行扩展 2~3 个变体（中英双语、同义词、锚点词）
-5. **搜索 + 抓取**：多源搜索、URL 去重、并发抓取
-6. **Findings 抽取**：用 flash_llm 从文档中提取与子任务相关的关键事实（3~8 条要点）
-
-**关键设计：**
-- 传给 reflect/rollout 的上下文是**子任务 title+reason**（非完整原始问题），防止查询跑偏到其他子任务
-- 保留原始查询参与检索，防止优化阶段的语义漂移
-- 已有 findings 的子任务自动跳过（支持增量 followup）
-- 每个子任务最多 10 条优化查询，最多 6 篇文档
-
-### 2.3 finalize — 综合推理
-
-文件：[deepresearch/nodes/finalize.py](deepresearch/nodes/finalize.py)
-
-- 汇总所有子任务 findings + 文档引用索引，生成最终答案
-- 输出 JSON：`reasoning / final_answer / confidence / needs_followup / research_gaps / followup_queries`
-- `reasoning` 串联各子任务推理链路（尤其是多跳依赖）
-
-**Prompt 优化**：
-- 有 `subtask_findings` 时，原始文档只附轻量索引（标题+URL），大幅压缩 prompt 体积
-- 无 findings 时回退到完整证据包
-- `max_tokens=2048` 限制输出长度
-
-**增量 followup 策略**（非清空重来）：
-- 保留原始子任务结构和已完成的 findings
-- 为每个 `research_gap` 创建独立 gap 子任务（`gap_0_0`, `gap_0_1`...），带定向查询
-- 重算 `parallel_groups`，已完成子任务由 execute_subtasks 自动跳过
-- 无 gaps 但有 followup_queries 时，创建通用 `followup_N` 子任务
-
-### 2.4 query_optimize — 查询优化引擎
-
-文件：[deepresearch/nodes/query_optimize.py](deepresearch/nodes/query_optimize.py)
-
-被 execute_subtasks 内部调用的两阶段查询优化流水线（参考 OAgents SearchReflector）：
-
-| 阶段 | 函数 | 说明 |
-|---|---|---|
-| Batch Reflection | `_reflect_batch()` | 一次 LLM 调用评估所有查询，识别问题并重写；支持 `\|` 分隔输出拆分复合查询 |
-| Parallel Rollout | `_rollout_query()` | 每条查询并行扩展 N 个变体，覆盖同义词/双语/锚点词 |
-| Result Reflection | `reflect_search_results()` | 对搜索结果进行相关性评分（similarity + idx 加权） |
-
-**防语义漂移机制**：
-- Prompt 明确要求保留领域关键术语，不做类别替换
-- 不确定同义时保留原词
-- 原始查询始终参与最终查询集
+- **子任务 DAG 拆解（`parse_claims`）**：生成研究简报（含 `problem_type`、`hard_constraints`、`key_entities`、`done_criteria`）及 2~5 个子任务（附 `guess_answer` 初步猜测），按 `depends_on` 拓扑排序计算 `parallel_groups`；搜索词延迟到执行阶段再生成。
+- **执行前计划审查（`review_plan`）**：识别风险、补充遗漏的 `missing_constraints`，决定并行策略（`keep` 或 `serialize`），并为每个子任务产出 `subtask_guidance`（指令、关注点、局部约束、工具白名单、预算档位）。
+- **显式任务包与执行记忆（`context_manager.py` / `memory.py`）**：为每个子任务构建裁剪后的 `TaskPacket`；每步记录 `StepRecord`，每并行组结束后用轻量模型生成 `group_summary` 压缩推理链。
+- **分层并行执行与失败反思重试（`execute_subtasks`）**：同层 `asyncio.gather` 并行；首次尝试直接按题型 A/E/V 模板生成查询（跳过 `query_optimize`），仅在候选为空或全部被核验淘汰时，经失败反思后再走 `_reflect_and_expand` 泛化重试（默认 `max_retries=1`）。
+- **原子级检索-抓取-压缩流水线**：多源并发检索、URL 归一化去重与轮询交错合并；网页抓完即刻并发进入 `compress_doc` 提取相关要点（网络 I/O 与 LLM I/O 重叠）。
+- **候选分支独立核验**：对每个候选实体单独构造 `candidate_packet`、独立生成百科与交叉锚点查询、独立搜索抓取（不共享已见 URL 集合）并独立裁决保留/剔除，最后融合幸存候选。
+- **综合判定与增量重规划（`finalize` + `replan`）**：`finalize` 汇总记忆与结构化发现并判断是否需要补查；`replan` 为纯规则节点，保留已完成子任务结果，仅追加 `gap_*` / `followup_*` 子任务并重算执行组。
+- **多源搜索与混合抓取**：搜索支持 Serper / 阿里云 IQS / DuckDuckGo / Wikipedia / Bocha（兼容 SerpApi）；抓取默认 `HybridFetcher`（`Simple -> Jina(direct) -> Jina(browser)`）。
 
 ---
 
-## 3. 搜索层
+## 2. 实际 5 节点主流程
 
-实现文件：[deepresearch/tools/search_tool.py](deepresearch/tools/search_tool.py)
+主图定义在 [deepresearch/graph.py](deepresearch/graph.py)：
 
-### 支持的 source spec
+| 节点 | 文件 | 实际使用的模型/逻辑 | 核心输入 → 输出 |
+|---|---|---|---|
+| `parse_claims` | [parse_claims.py](deepresearch/nodes/parse_claims.py) | 主模型 `llm`（默认 `qwen3.5-plus`） | 问题 + 匹配的 `plan_tips` → `research_brief`、`subtasks`（`queries=[]`）、`parallel_groups` |
+| `review_plan` | [review_plan.py](deepresearch/nodes/review_plan.py) | `flash_llm or llm` | 简报 + DAG → 补齐 `hard_constraints`、确定 `group_strategy`、产出 `plan_review` |
+| `execute_subtasks` | [execute_subtasks.py](deepresearch/nodes/execute_subtasks.py) | `flash_llm or llm` | `parallel_groups` + `plan_review` + 历史记忆 → `subtask_findings`、`documents`、`execution_memory`、`task_packets`、`worker_artifacts` |
+| `finalize` | [finalize.py](deepresearch/nodes/finalize.py) | `flash_llm`（见 `graph.py`） | 执行记忆 + `subtask_findings` + 文档轻量索引 → `final_answer`、`needs_followup`、`research_gaps`、`queries`、`iteration+1` |
+| `replan` | [replan.py](deepresearch/nodes/replan.py) | 纯程序规则（无 LLM） | `research_gaps` + `queries` → 追加增量补查子任务、重算 `parallel_groups` |
 
-- `serper`（或 `google`）
-- `iqs`（或 `aliyun_iqs` / `aliyun-iqs`）
-- `duckduckgo`（或 `ddg`）
-- `wikipedia`（或 `wiki`）
-- `bocha`
-- 兼容：`serpapi[:engine]`、`bing`、`baidu`、`yahoo`（需 SerpApi key）
+### 2.1 子任务内部闭环（`execute_subtasks`）
 
-### 多源聚合行为
+对当前并行组内尚未产出结果的每个子任务，内部执行如下步骤：
 
-- 并发请求各源
-- 统一转成 `SearchResult`
-- URL 归一化去重，交错合并（round-robin）提升来源多样性
-- 运行时输出 `source_raw_counts` 与 `source_errors`
+```text
+[1] 占位符替换（用前序 candidates[0] 替换 [STx]） + build_task_packet()
+      ↓
+[2] 查询生成：
+      - 首次尝试 (attempt=0)：_generate_queries()（按 problem_type 套 A/E/V 模板，跳过 query_optimize）
+      - 失败重试 (attempt=1)：_optimize_queries_for_subtask()（带失败诊断调用 _reflect_and_expand）
+      ↓
+[3] 原子流水线 (_search_fetch_compress)：
+      多源搜索（每条 query 默认取前 3 条，受 max_docs 上限控制）
+      → 并发抓取（HTML 关键词切块选段 / PDF 前 5 页）
+      → 抓完即刻 compress_doc()（最多读前 2,000 字符）
+      ↓
+[4] 结构化抽取 (_extract_structured_findings) + 融入规划阶段 guess_answer
+      ↓
+[5] 候选分支独立核验 (_verify_candidates_in_isolation)：
+      每个候选各自独立走：生成验证词 → 独立检索抓取压缩 → 裁决保留/剔除 → 融合幸存者
+      ↓
+[6] 局部决策：
+      - 有幸存候选 → 结束本子任务，写入 ExecutionMemory
+      - 无幸存候选且未达 max_retries(默认1) → _failure_reflect_subtask() 产出诊断，回到 [2] 重试
+```
+
+### 2.2 全局补查与终止条件（`finalize` → `replan`）
+
+- `finalize` 输出 `needs_followup` 后，只有同时满足以下三个条件才会进入补查循环：
+  1. 模型判定 `needs_followup == True`
+  2. `iteration + 1 < max_iterations`（默认 `max_iterations = 4`，含首轮）
+  3. 给出的 `followup_queries` 非空（最多保留 6 条）
+- `replan` 不会清空已有结果：原有已完成子任务保存在 `subtask_findings` 中，下一轮进入 `execute_subtasks` 时自动跳过，仅运行新增的 `gap_*` 或 `followup_*` 子任务。
 
 ---
 
-## 4. 抓取层
+## 3. 代码中存在但未接入当前主流程的模块
 
-实现文件：[deepresearch/tools/fetch_tool.py](deepresearch/tools/fetch_tool.py)
+便于排查与后续二次开发时区分“已启用能力”和“保留/历史代码”：
 
-### 可用抓取器
+| 模块 / 文件 | 说明 |
+|---|---|
+| `reflect_search_results()`（位于 [query_optimize.py](deepresearch/nodes/query_optimize.py)） | 基于 LLM 对搜索结果做相关性打分重排，当前 `execute_subtasks` 主流程未调用 |
+| `make_query_optimize_node*`（位于 [query_optimize.py](deepresearch/nodes/query_optimize.py)） | 独立查询优化图节点，当前仅复用其内部 `_reflect_and_expand()` 用于重试阶段 |
+| `search_result_filter_prompt` / `subtask_guess_prompt`（位于 [execute_subtasks.yaml](deepresearch/prompts/execute_subtasks.yaml)） | 已定义 Prompt，当前主代码未接入调用 |
+| [deepresearch/nodes/retrieve.py](deepresearch/nodes/retrieve.py) | 旧版独立检索节点，不在当前 5 节点主图中 |
+| [deepresearch_graph.mmd](deepresearch_graph.mmd) | 历史 6 节点旧流程图，已落后于 `graph.py` |
+
+---
+
+## 4. 搜索层与抓取层
+
+### 4.1 多源搜索（[search_tool.py](deepresearch/tools/search_tool.py)）
+
+- 支持源：`serper`（别名 `google`）、`iqs`（`aliyun_iqs` / `aliyun-iqs`）、`duckduckgo`（`ddg`）、`wikipedia`（`wiki`）、`bocha`，以及兼容 `serpapi[:engine]`。
+- 聚合逻辑：并发请求各源 → 统一转 `SearchResult` → URL 归一化去重 → 轮询交错合并（round-robin）保证来源多样性。
+- 说明：默认多源列表为 `serper,iqs,duckduckgo,wikipedia`；缺少对应 API Key 的源会自动跳过，全部不可用时回退 `DuckDuckGoSearcher`。
+
+### 4.2 网页与文档抓取（[fetch_tool.py](deepresearch/tools/fetch_tool.py)）
 
 | 抓取器 | 说明 |
 |---|---|
-| `SimpleFetcher` | HTML（BeautifulSoup）+ PDF（pypdf）抽取，支持按 query 做相关段提取 |
-| `JinaReaderFetcher` | 通过 Jina Reader 网关抓正文，支持 engine/return_format/token_budget |
-| `HybridFetcher` | 顺序回退：Simple → Jina(direct) → Jina(browser) |
+| `SimpleFetcher` | `httpx` + `BeautifulSoup` 抓 HTML；`pypdf` 抽 PDF（**默认仅取前 5 页**）；HTML 按 `query` 做轻量关键词切块选段 |
+| `JinaReaderFetcher` | 通过 Jina Reader 网关提取正文，支持 `direct` / `browser` 引擎与 token 预算控制 |
+| `HybridFetcher`（默认） | 顺序回退：`SimpleFetcher -> Jina(direct) -> Jina(browser)` |
 
-`build_fetcher()` 根据环境变量 `FETCH_MODE` 选择模式。
+默认选段与压缩截断参数：
+- 网页正文上限 `FETCH_MAX_CHARS=12000`
+- 切块选段：`FETCH_QUERY_CHUNK_SIZE=800`、`FETCH_QUERY_CHUNK_OVERLAP=120`、`FETCH_QUERY_TOPK=3`（按关键词命中数选前 3 个正分块，无命中则回退原文）
+- 压缩输入上限：`compress_doc` 默认最多读取前 `2000` 字符
 
 ---
 
 ## 5. 环境变量配置
 
-请在项目根目录创建 `.env`。
-
-### 5.1 LLM
+在仓库根目录创建 `.env`（已被 `.gitignore` 忽略）：
 
 ```env
+# ── LLM ──
 DASHSCOPE_API_KEY=YOUR_DASHSCOPE_KEY
 DEEPRESEARCH_MODEL=qwen3.5-plus
 DEEPRESEARCH_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 DEEPRESEARCH_TEMPERATURE=0.2
-ENABLE_THINKING=1
-MAX_TOKENS=2000
+ENABLE_THINKING=false
 
-# Flash 模型（查询优化 / findings 抽取用）
-FLASH_MODEL=qwen3.5-flash
-FLASH_TEMPERATURE=0.3
-```
+# 轻量模型（review_plan / execute_subtasks / finalize）
+FLASH_MODEL=qwen-flash
+FLASH_TEMPERATURE=0.2
 
-### 5.2 多源搜索
-
-```env
+# ── 多源搜索 ──
 SEARCH_SOURCES=serper,iqs,duckduckgo,wikipedia
 SEARCH_PER_SOURCE_RESULTS=5
 SEARCH_MAX_RESULTS=8
 SEARCH_TIMEOUT_S=20
-
-# Serper
-SERPER_API_KEY=YOUR_SERPER_KEY
-SERPER_SAFE=active   # active / off
-
-# IQS
-IQS_API_KEY=YOUR_IQS_KEY
+SERPER_API_KEY=
+SERPER_SAFE=active
+IQS_API_KEY=
 IQS_BASE_URL=https://cloud-iqs.aliyuncs.com
 IQS_ENGINE_TYPE=Generic
-IQS_AUTH_MODE=bearer # bearer / x-api-key
-
-# Optional
+IQS_AUTH_MODE=bearer
 BOCHA_API_KEY=
 SERPAPI_API_KEY=
-```
 
-### 5.3 抓取
-
-```env
+# ── 抓取（默认 hybrid） ──
+FETCH_MODE=hybrid
 FETCH_TIMEOUT_S=20
 FETCH_MAX_CHARS=12000
-
-# simple | jina | hybrid
-FETCH_MODE=simple
-
+FETCH_QUERY_TOPK=3
+FETCH_QUERY_CHUNK_SIZE=800
+FETCH_QUERY_CHUNK_OVERLAP=120
 JINA_READER_BASE_URL=https://r.jina.ai/http://
 JINA_API_KEY=
 JINA_ENGINE=direct
 JINA_RETURN_FORMAT=text
 JINA_TOKEN_BUDGET=50000
-
-# query 相关段提取参数
-FETCH_QUERY_TOPK=3
-FETCH_QUERY_CHUNK_SIZE=800
-FETCH_QUERY_CHUNK_OVERLAP=120
 ```
 
 ---
 
 ## 6. 运行方式
 
-### 6.1 单题评测
-
 ```bash
+# 单题评测（默认运行 run_one_eval.py 内置验证题）
 python run_one_eval.py
+
+# 启动 AgentScope Runtime 服务（可选）
+python app.py
+
+# 单独测试搜索工具 / 抓取工具
+python deepresearch/tools/search_tool.py
+python deepresearch/tools/fetch_tool.py
 ```
-
-输出包括：子任务规划 → 各子任务 findings → 文档列表 → 最终答案。
-
-### 6.2 启动 AgentApp（可选）
-
-入口在 [app.py](app.py)，使用 agentscope runtime 部署。
 
 ---
 
 ## 7. 关键文件索引
 
-| 文件 | 用途 |
+| 文件 | 职责 |
 |---|---|
-| [deepresearch/config.py](deepresearch/config.py) | 配置管理，`create_llm()` + `create_flash_llm()` |
-| [deepresearch/state.py](deepresearch/state.py) | LangGraph 状态定义（含 subtasks/parallel_groups/subtask_findings） |
-| [deepresearch/graph.py](deepresearch/graph.py) | 3 节点图 + 条件路由 |
-| [deepresearch/nodes/parse_claims.py](deepresearch/nodes/parse_claims.py) | 子任务规划 + 拓扑排序 |
-| [deepresearch/nodes/execute_subtasks.py](deepresearch/nodes/execute_subtasks.py) | 子任务执行器（核心节点） |
-| [deepresearch/nodes/query_optimize.py](deepresearch/nodes/query_optimize.py) | 查询优化引擎（reflect + rollout） |
-| [deepresearch/nodes/finalize.py](deepresearch/nodes/finalize.py) | 综合推理 + 增量 followup |
-| [deepresearch/nodes/retrieve.py](deepresearch/nodes/retrieve.py) | 搜索+抓取基础逻辑（被 execute_subtasks 内部复用） |
-| [deepresearch/plan_tips.py](deepresearch/plan_tips.py) | 关键词匹配的规划经验规则 |
-| [deepresearch/tools/search_tool.py](deepresearch/tools/search_tool.py) | 多源搜索聚合 |
-| [deepresearch/tools/fetch_tool.py](deepresearch/tools/fetch_tool.py) | 抓取器（Simple/Jina/Hybrid） |
+| [deepresearch/graph.py](deepresearch/graph.py) | 5 节点主图定义与 `replan` 条件路由 |
+| [deepresearch/state.py](deepresearch/state.py) | `DeepResearchState` 状态定义 |
+| [deepresearch/schemas.py](deepresearch/schemas.py) | `SearchResult` / `Document` / `SubtaskResult` 数据模型 |
+| [deepresearch/config.py](deepresearch/config.py) | LLM/Flash 配置加载与实例创建 |
+| [deepresearch/nodes/parse_claims.py](deepresearch/nodes/parse_claims.py) | 子任务 DAG 拆解与拓扑分层 |
+| [deepresearch/nodes/review_plan.py](deepresearch/nodes/review_plan.py) | 执行前计划审查、补约束与策略控制 |
+| [deepresearch/nodes/execute_subtasks.py](deepresearch/nodes/execute_subtasks.py) | 分层执行、检索抓取压缩流水线、候选独立核验与局部重试 |
+| [deepresearch/nodes/finalize.py](deepresearch/nodes/finalize.py) | 汇总推理、最终回答与补查决策 |
+| [deepresearch/nodes/replan.py](deepresearch/nodes/replan.py) | 增量补查子任务生成与重分组（纯规则） |
+| [deepresearch/nodes/query_optimize.py](deepresearch/nodes/query_optimize.py) | `_reflect_and_expand`（重试调用）与未接入的 `reflect_search_results` |
+| [deepresearch/context_manager.py](deepresearch/context_manager.py) | `TaskPacket` 与 `CandidatePacket` 上下文裁剪构造 |
+| [deepresearch/memory.py](deepresearch/memory.py) | `ExecutionMemory`、`StepRecord` 与组级摘要压缩 |
+| [deepresearch/plan_tips.py](deepresearch/plan_tips.py) | 基于问题特征匹配的启发式规划经验库 |
+| [deepresearch/prompt_loader.py](deepresearch/prompt_loader.py) | 加载 `deepresearch/prompts/*.yaml` 模板 |
+| [deepresearch/tools/search_tool.py](deepresearch/tools/search_tool.py) | 多源并发搜索与交错合并 |
+| [deepresearch/tools/fetch_tool.py](deepresearch/tools/fetch_tool.py) | Simple / Jina / Hybrid 网页与 PDF 抓取 |
+| [deepresearch/tools/compress.py](deepresearch/tools/compress.py) | 单文档相关要点压缩（原子流水线组件） |
+| [run_one_eval.py](run_one_eval.py) | 单题运行与调试入口 |
 
 ---
 
 ## 8. 常见问题
 
-### Q1: 为什么某搜索源显示 0 条？
-
-看 `source_errors`。例如 `wikipedia: ConnectTimeout` 是网络可达性问题。
-
-### Q2: finalize 报 `data_inspection_failed` (400)
-
-输入证据可能触发了风控。缓解方式：
-- 开启 `SERPER_SAFE=active`
-- 缩短 `FETCH_MAX_CHARS`
-
-### Q3: 子任务的查询混合了多个检索目标怎么办？
-
-系统已内置三层防护：
-1. `parse_claims` 的查询编写规则要求每条查询只检索一个实体
-2. `DEPS_QUERY_REFINE_PROMPT` 明确禁止混合检索
-3. `BATCH_REFLECTION_PROMPT` 对 Complex Requirements 强制拆分（`|` 分隔输出）
-
-### Q4: followup 会重跑所有子任务吗？
-
-不会。已完成子任务的 findings 保留在 state 中，execute_subtasks 自动跳过已有 findings 的子任务，只执行新增的 gap 子任务。
-
-
+- **某搜索源返回 0 条**：检查 `source_errors`，常见原因为网络超时、代理未通或未配置对应 Key。
+- **PDF 搜到了但抽不到关键句**：`SimpleFetcher._parse_pdf` 默认只读取前 5 页；长 PDF 中靠后的关键段落需依赖其他网页来源或扩展解析策略。
+- **普通网页选了 3 段但关键句仍丢失**：3 个 800 字符分块合计可达 ~2,400 字符，而 `compress_doc` 默认仅截取前 2,000 字符。
+- **`finalize` 报 `data_inspection_failed` (400)**：开启 `SERPER_SAFE=active` 并调低 `FETCH_MAX_CHARS`。
+- **增量补查不会重跑旧子任务**：已完成子任务保留在 `subtask_findings` 中，新一轮自动跳过，只跑 `replan` 新增的 `gap_*` / `followup_*` 任务。
