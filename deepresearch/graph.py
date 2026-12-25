@@ -38,7 +38,7 @@ def build_deepresearch_graph(llm, searcher, fetcher, flash_llm=None):
     g = StateGraph(DeepResearchState)
 
     g.add_node("parse_claims", make_parse_claims_node(llm))
-    g.add_node("review_plan", make_review_plan_node(flash_llm or llm))
+    g.add_node("review_plan", make_review_plan_node(llm))  # Plus 主模型：计划审查 + 约束三轮原题溯源内检
     g.add_node("execute_subtasks", make_execute_subtasks_node(llm, flash_llm, searcher, fetcher))
     g.add_node("finalize", make_finalize_node(flash_llm)) ## flash总结反思
     g.add_node("replan", make_replan_node())
