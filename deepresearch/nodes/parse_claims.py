@@ -9,6 +9,7 @@ OAgents 风格子任务拆解：
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from typing import Callable, Dict, List, Set
@@ -20,13 +21,21 @@ from ..plan_tips import get_plan_tips, format_tips_for_prompt
 from ..prompt_loader import load_prompt
 
 
+def _is_verbose() -> bool:
+    return os.getenv("DEEPRESEARCH_VERBOSE", "0").strip().lower() in ("1", "true", "yes")
+
+
 async def _ainvoke_with_stream_debug(llm, prompt: str, tag: str = "parse_claims") -> str:
     """
-    调试用：优先走 astream 流式打印模型输出，便于观察卡点。
-    若模型不支持流式，则退回 ainvoke。
+    优先走 astream 流式接收（便于拆分首包等待与生成耗时）；
+    默认只输出简洁中文进度，开启 DEEPRESEARCH_VERBOSE=1 时打印原始流文本。
     """
+    verbose = _is_verbose()
     t0 = time.perf_counter()
-    print(f"[{tag}] request_sent, prompt_len={len(prompt)}")
+    if verbose:
+        print(f"[{tag}] request_sent, prompt_len={len(prompt)}")
+    else:
+        print("  ▸ 正在调用主模型拆解问题与规划子任务...")
 
     # 优先尝试流式
     if hasattr(llm, "astream"):
@@ -41,43 +50,34 @@ async def _ainvoke_with_stream_debug(llm, prompt: str, tag: str = "parse_claims"
                 chunk_count += 1
                 if first_token_at is None:
                     first_token_at = time.perf_counter()
-                    print(f"[{tag}] first_token_latency={first_token_at - t0:.2f}s")
-                    print(f"[{tag}] stream_start >>>")
-                print(text, end="", flush=True)
+                    if verbose:
+                        print(f"[{tag}] first_token_latency={first_token_at - t0:.2f}s")
+                        print(f"[{tag}] stream_start >>>")
+                if verbose:
+                    print(text, end="", flush=True)
                 chunks.append(text)
 
-            if first_token_at is not None:
+            if verbose and first_token_at is not None:
                 print(f"\n[{tag}] <<< stream_end")
             t1 = time.perf_counter()
             total = t1 - t0
             out_text = "".join(chunks)
             if first_token_at is None:
-                print(f"[{tag}] no_stream_chunk_received, total_latency={total:.2f}s")
-                print(f"[{tag}] diagnosis=请求/排队慢（首包未返回）")
+                print(f"  ⚠️ 未收到流式输出（耗时 {total:.2f}s）")
             else:
                 first = first_token_at - t0
                 gen = t1 - first_token_at
-                print(
-                    f"[{tag}] timing_breakdown: request_wait={first:.2f}s, "
-                    f"output_stream={gen:.2f}s, total={total:.2f}s, chunks={chunk_count}, out_len={len(out_text)}"
-                )
-                if first > 8 and gen < 3:
-                    print(f"[{tag}] diagnosis=请求慢（首包等待长，输出本身快）")
-                elif first < 3 and gen > 8:
-                    print(f"[{tag}] diagnosis=输出慢（首包快，但生成耗时长）")
-                else:
-                    print(f"[{tag}] diagnosis=请求与输出均有耗时")
+                print(f"  ✓ 规划模型响应完成（总耗时 {total:.1f}s｜首字 {first:.2f}s｜生成 {gen:.1f}s）")
             return out_text
         except Exception as e:
-            print(f"[{tag}] stream_failed, fallback_to_ainvoke: {e}")
+            print(f"  ⚠️ 流式接收失败，自动切换为普通调用（{type(e).__name__}）")
 
     # 回退：非流式
     resp = await llm.ainvoke(prompt)
     t1 = time.perf_counter()
     total = t1 - t0
     out = str(getattr(resp, "content", "") or "")
-    print(f"[{tag}] non_stream_done, total_latency={total:.2f}s, out_len={len(out)}")
-    print(f"[{tag}] diagnosis=无法拆分首包与输出时间（非流式回退）")
+    print(f"  ✓ 规划模型响应完成（非流式，耗时 {total:.1f}s）")
     return out
 
 
@@ -147,19 +147,17 @@ SUBTASK_PLAN_PROMPT = load_prompt("parse_claims.yaml", "subtask_plan_prompt")
 
 def make_parse_claims_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
     async def parse_claims(state: DeepResearchState) -> DeepResearchState:
-        print("\n============ parse_claims(subtask planning) 阶段 ============")
+        print("\n================ [第 1 站 · 问题拆解 parse_claims] ================")
         question = state.get("question") or _extract_last_user_question(state.get("messages", []))
-        print(f"[parse_claims] question_len={len(question)}")
 
         # OAgents Plan Tips：根据问题特征注入经验规则
         tips = get_plan_tips(question)
         tips_block = format_tips_for_prompt(tips)
         if tips_block:
             tips_block = "\n\n" + tips_block + "\n"
-            print(f"[parse_claims] plan_tips matched: {len(tips)} tips")
         else:
             tips_block = ""
-            print("[parse_claims] plan_tips matched: 0 tips")
+        print(f"  问题长度：{len(question)} 字｜命中规划经验：{len(tips)} 条")
 
         prompt = SUBTASK_PLAN_PROMPT.format(
             question=question,
@@ -168,12 +166,9 @@ def make_parse_claims_node(llm) -> Callable[[DeepResearchState], DeepResearchSta
 
         try:
             raw = await _ainvoke_with_stream_debug(llm, prompt, tag="parse_claims")
-            t_parse0 = time.perf_counter()
             obj = _safe_json_obj(raw)
-            t_parse1 = time.perf_counter()
-            print(f"[parse_claims] json_parse_latency={t_parse1 - t_parse0:.3f}s")
         except Exception as e:
-            print(f"[parse_claims] LLM parse failed: {e}")
+            print(f"  ⚠️ 规划 JSON 解析失败，将退化为单子任务（{type(e).__name__}: {e}）")
             obj = {}
 
         # ── 解析子任务（不含 queries，查询在执行阶段生成） ──
@@ -220,17 +215,22 @@ def make_parse_claims_node(llm) -> Callable[[DeepResearchState], DeepResearchSta
             "done_criteria": [str(x).strip() for x in obj.get("done_criteria", []) if str(x).strip()],
         }
 
-        # 打印规划结果
-        print(f"[parse_claims] subtasks={len(subtasks)}, parallel_groups={parallel_groups}")
-        print(f"[parse_claims] problem_type={brief.get('problem_type', 'unknown')}, answer_format={brief.get('answer_format', '')}")
-        print(f"[parse_claims] hard_constraints={brief.get('hard_constraints', [])}")
+        # 打印人类友好的规划摘要
+        layers_str = " → ".join(f"[{' + '.join(g)}]" for g in parallel_groups)
+        print(f"  题型判断：{brief.get('problem_type', 'unknown')}｜期望答案：{brief.get('answer_format', '')}")
+        print(f"  拆解结果：共 {len(subtasks)} 个子任务，分 {len(parallel_groups)} 层执行：{layers_str}")
+        if brief.get("hard_constraints"):
+            print(f"  硬约束清单（{len(brief['hard_constraints'])} 条）：")
+            for idx, c in enumerate(brief["hard_constraints"], 1):
+                print(f"    {idx}. {c}")
+        print("  子任务明细：")
         for st in subtasks:
-            deps = st['depends_on']
-            guess = st.get('guess_answer', '')
-            print(f"  [{st['id']}] {st['title']}  (deps={deps})")
-            print(f"       reason: {st['reason']}")
+            deps = st["depends_on"]
+            dep_label = "、".join(deps) if deps else "无"
+            guess = st.get("guess_answer", "")
+            print(f"    • [{st['id']}] {st['title']}（依赖：{dep_label}）")
             if guess:
-                print(f"       🔮 guess: {guess}")
+                print(f"      初步猜测：{guess}")
 
         progress_msg = AIMessage(
             content=f"[plan] 拆解为 {len(subtasks)} 个子任务，"

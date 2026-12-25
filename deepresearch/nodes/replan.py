@@ -31,7 +31,7 @@ def _dedup_strings(values: List[str]) -> List[str]:
 
 def make_replan_node() -> Callable[[DeepResearchState], DeepResearchState]:
     async def replan(state: DeepResearchState) -> DeepResearchState:
-        print("\n============ replan 阶段 ============")
+        print("\n================ [第 5 站 · 规则重规划 replan] ================")
 
         needs_followup = bool(state.get("needs_followup", False))
         iteration = int(state.get("iteration", 0))
@@ -42,7 +42,7 @@ def make_replan_node() -> Callable[[DeepResearchState], DeepResearchState]:
         plan_review = dict(state.get("plan_review", {}) or {})
 
         if not needs_followup:
-            print("[replan] finalize 已判定无需补充检索。")
+            print("  ✓ 无需补充检索，流程结束并输出最终答案。")
             return {"messages": [AIMessage(content="[replan] 无需改计划。")]}
 
         updated_subtasks = list(subtasks)
@@ -64,7 +64,7 @@ def make_replan_node() -> Callable[[DeepResearchState], DeepResearchState]:
                 "guess_answer": "",
             })
             existing_ids.add(gap_id)
-            print(f"[replan] 新增 gap 子任务: [{gap_id}] {gap[:60]}")
+            print(f"  + 新增补查任务 [{gap_id}]：{gap[:70]}")
 
         if not new_gaps and next_queries:
             fallback_id = f"followup_{iteration}"
@@ -77,7 +77,7 @@ def make_replan_node() -> Callable[[DeepResearchState], DeepResearchState]:
                     "depends_on": [],
                     "guess_answer": "",
                 })
-                print(f"[replan] 新增 fallback 子任务: [{fallback_id}]")
+                print(f"  + 新增兜底补查任务 [{fallback_id}]")
 
         new_groups = _compute_parallel_groups(updated_subtasks)
         if str(plan_review.get("group_strategy", "")).lower() == "serialize":

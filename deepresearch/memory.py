@@ -271,16 +271,17 @@ class ExecutionMemory:
     # ── 调试 ──
     
     def print_summary(self) -> None:
-        """打印记忆摘要（调试用）"""
-        print(f"\n  ═══ 执行记忆状态 ═══")
-        print(f"  已记录 {len(self.steps)} 个步骤, {len(self.group_summaries)} 个组摘要")
+        """打印人类友好的记忆摘要"""
+        print(f"\n  ── 执行记忆快照（已完成 {len(self.steps)} 步｜{len(self.group_summaries)} 段阶段摘要）──")
         for sid in self.execution_order:
             rec = self.steps.get(sid)
             if rec:
-                status = "✓" if rec.success else "✗"
-                print(f"  [{rec.step_id}] {status} {rec.best_answer or '(空)'} (conf={rec.confidence:.1f}, attempts={rec.attempt_count})")
+                status = "✅" if rec.success else "❌"
+                ans = rec.best_answer or "(未锁定)"
+                print(f"    {status} [{rec.step_id}] {ans[:90]}（置信度 {rec.confidence:.2f}｜耗时 {rec.duration_s:.1f}s）")
         for gi, summary in sorted(self.group_summaries.items()):
-            print(f"  [组{gi}摘要] {summary[:120]}")
+            short_s = summary if len(summary) <= 130 else summary[:130] + "..."
+            print(f"    📝 第 {gi + 1} 层摘要：{short_s}")
 
 
 # ───────── Group Summary 生成 ─────────

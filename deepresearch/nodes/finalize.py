@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Callable, Dict, List
 
@@ -113,7 +114,7 @@ def _format_subtask_findings(subtask_findings: Dict[str, any], subtasks: List[Di
 
 def make_finalize_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
     async def finalize(state: DeepResearchState) -> DeepResearchState:
-        print("\n============ finalize 阶段 ============")
+        print("\n================ [第 4 站 · 汇总与缺口判定 finalize] ================")
         question: str = state.get("question", "")
         brief = state.get("research_brief", {}) or {}
         docs: List[Document] = state.get("documents", []) or []
@@ -122,9 +123,9 @@ def make_finalize_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
         iteration = int(state.get("iteration", 0))
         max_iterations = int(state.get("max_iterations", 4))
         gaps = state.get("research_gaps", []) or []
+        verbose = os.getenv("DEEPRESEARCH_VERBOSE", "0").strip().lower() in ("1", "true", "yes")
 
-        print(f"[finalize] iteration={iteration}/{max_iterations}, "
-              f"documents={len(docs)}, subtask_findings={len(subtask_findings)}, gaps={len(gaps)}")
+        print(f"  当前轮次：第 {iteration + 1} / {max_iterations} 轮｜累计文档：{len(docs)} 篇｜子任务发现：{len(subtask_findings)} 项")
 
         # 构建证据：子任务发现 + 原始文档
         findings_text = _format_subtask_findings(subtask_findings, subtasks)
@@ -137,21 +138,23 @@ def make_finalize_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
             memory_context = memory.to_context_for_finalize()
             if memory_context:
                 findings_text = memory_context + "\n\n" + findings_text
-                print(f"[finalize] 已注入执行记忆上下文 ({len(memory_context)} chars)")
 
         # 有 subtask_findings 时只附轻量索引，否则灌全文
         if subtask_findings:
             sources_text = _format_sources_index(docs)
             sources_label = "文档引用索引"
+            print(f"  上下文输入：执行记忆 {len(memory_context)} 字 + 结构化发现 {len(subtask_findings)} 项 + 轻量文档索引 {len(docs)} 篇（不重灌正文）")
         else:
             sources_text = _format_sources_full(docs)
             sources_label = "原始证据包"
+            print(f"  上下文输入：无子任务发现，回退使用原始证据包 {len(docs)} 篇")
 
-        print(f"[finalize] findings_text_len={len(findings_text)}, sources_text_len={len(sources_text)}")
-        print(f"[finalize] findings_text_preview:\n{_preview_block(findings_text)}")
-        print(f"[finalize] {sources_label}_preview:\n{_preview_block(sources_text)}")
+        if verbose:
+            print(f"[finalize] findings_text_len={len(findings_text)}, sources_text_len={len(sources_text)}")
+            print(f"[finalize] findings_text_preview:\n{_preview_block(findings_text)}")
+            print(f"[finalize] {sources_label}_preview:\n{_preview_block(sources_text)}")
         if gaps:
-            print(f"[finalize] known_gaps: {gaps}")
+            print(f"  已有待补缺口：{'；'.join(gaps)}")
 
         prompt = FINALIZE_PROMPT.format(
             question=question,
@@ -161,10 +164,9 @@ def make_finalize_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
             sources_text=sources_text,
         )
 
-        print(f"[finalize] prompt_len={len(prompt)} chars")
+        print("  ▸ 正在综合证据并判断是否需要补充检索...")
         resp = await llm.ainvoke(prompt)
         raw = str(resp.content)
-        print(f"[finalize] raw_len={len(raw)}")
 
         try:
             obj = _safe_json_obj(raw)
@@ -172,9 +174,6 @@ def make_finalize_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
             obj = {}
 
         reasoning = str(obj.get("reasoning", "")).strip()
-        if reasoning:
-            print(f"[finalize] reasoning: {reasoning[:200]}...")
-
         answer_text = str(obj.get("final_answer", "")).strip()
         if not answer_text:
             answer_text = "Final Answer: Unknown\n\nEvidence: 当前证据不足，无法稳定锁定唯一答案。"
@@ -188,6 +187,20 @@ def make_finalize_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
         need_followup = model_need_followup and has_room and bool(next_queries)
 
         new_gaps = [str(x).strip() for x in obj.get("research_gaps", []) if str(x).strip()]
+        conf = obj.get("confidence", 0)
+        if reasoning:
+            short_reason = reasoning if len(reasoning) <= 260 else reasoning[:260] + "..."
+            print(f"  终审推理：{short_reason}")
+        print(
+            f"  三道护栏判定：模型建议补查={'是' if model_need_followup else '否'}"
+            f" ｜ 补搜词={len(next_queries)} 条"
+            f" ｜ 剩余轮次={max(0, max_iterations - iteration - 1)}"
+            f"  →  最终决定：{'继续补查' if need_followup else '结束交付'}（置信度 {conf}）"
+        )
+        if need_followup and new_gaps:
+            print(f"  识别缺口：{'；'.join(new_gaps)}")
+        if need_followup and next_queries:
+            print(f"  建议补搜词：{' ｜ '.join(next_queries)}")
         progress = AIMessage(
             content=(
                 f"[finalize] 置信度={obj.get('confidence', 0)}，"

@@ -43,30 +43,41 @@ async def main():
     # 3) 跑图
     result_state = await graph.ainvoke({"messages": msgs}, config=config)
 
-    # 4) 打印每一步产物
-    print("\n====== [parse_claims 输出] subtasks ======")
-    for st in result_state.get("subtasks", []):
-        deps = st.get('depends_on', [])
-        print(f"  [{st.get('id')}] {st.get('title')}  (deps={deps})")
-        for q in st.get("queries", []):
-            print(f"       -> {q}")
+    # 4) 打印人类友好的最终汇总报告
+    print("\n" + "=" * 62)
+    print("                    🎯 最终运行报告")
+    print("=" * 62)
 
-    print("\n====== [subtask_findings 输出] ======")
-    for st_id, findings in (result_state.get("subtask_findings", {}) or {}).items():
-        if isinstance(findings, dict):
-            preview = json.dumps(findings, ensure_ascii=False)[:400]
+    print("\n【1. 最终答案】")
+    print(result_state.get("final_answer", "").strip() or "（未生成最终答案）")
+
+    print("\n【2. 子任务推理链总览】")
+    subtasks = result_state.get("subtasks", []) or []
+    st_findings = result_state.get("subtask_findings", {}) or {}
+    for st in subtasks:
+        st_id = st.get("id", "")
+        title = st.get("title", "")
+        f = st_findings.get(st_id)
+        if isinstance(f, dict):
+            cands = f.get("candidates", []) or []
+            status = "✅" if cands else "❌"
+            best = cands[0] if cands else "未锁定候选"
+            conf = f.get("confidence", 0)
+            print(f"  {status} [{st_id}] {title}")
+            print(f"     结论：{best}（置信度 {conf}）")
+            if len(cands) > 1:
+                print(f"     其他候选：{'；'.join(cands[1:])}")
         else:
-            preview = str(findings)[:400]
-        print(f"  [{st_id}] {preview}")
+            print(f"  ⏳ [{st_id}] {title}（无记录）")
 
-    print("\n====== [retrieve 输出] documents URLs ======")
-    docs = result_state.get("documents", [])
-    for i, d in enumerate(docs, start=1):
-        title = (d.title or "").strip().replace("\n", " ")
-        print(f"[S{i}] {title} | {d.url}")
-
-    print("\n====== [finalize 输出] final_answer ======")
-    print(result_state.get("final_answer", ""))
+    docs = result_state.get("documents", []) or []
+    print(f"\n【3. 参考来源清单（共 {len(docs)} 篇去重网页）】")
+    for i, d in enumerate(docs[:15], start=1):
+        title = (d.title or "无标题").strip().replace("\n", " ")
+        print(f"  [S{i}] {title[:70]} | {d.url}")
+    if len(docs) > 15:
+        print(f"  ... 其余 {len(docs) - 15} 篇略")
+    print("=" * 62)
 
 
 

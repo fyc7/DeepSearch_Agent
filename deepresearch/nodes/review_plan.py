@@ -57,7 +57,7 @@ def _dedup_strings(values: List[str]) -> List[str]:
 
 def make_review_plan_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
     async def review_plan(state: DeepResearchState) -> DeepResearchState:
-        print("\n============ review_plan 阶段 ============")
+        print("\n================ [第 2 站 · 执行前审查 review_plan] ================")
 
         question = str(state.get("question", "")).strip()
         brief = dict(state.get("research_brief", {}) or {})
@@ -131,11 +131,20 @@ def make_review_plan_node(llm) -> Callable[[DeepResearchState], DeepResearchStat
 
         assessment = str(plan_review.get("assessment", "")).strip()
         risks = plan_review.get("global_risks", []) or []
-        print(f"[review_plan] group_strategy={plan_review.get('group_strategy')}, risks={len(risks)}")
+        missing = plan_review.get("missing_constraints", []) or []
+        strategy = str(plan_review.get("group_strategy", "keep"))
+        strategy_zh = "改为串行执行（防隐性依赖风险）" if strategy == "serialize" else "保持原并行分组"
+        print(f"  执行策略：{strategy_zh}｜补充约束：{len(missing)} 条｜识别风险：{len(risks)} 项")
         if assessment:
-            print(f"[review_plan] assessment: {assessment}")
+            print(f"  审查结论：{assessment}")
+        if missing:
+            print("  补充遗漏约束：")
+            for idx, m in enumerate(missing, 1):
+                print(f"    {idx}. {m}")
         if risks:
-            print(f"[review_plan] global_risks: {risks}")
+            print("  主要风险提示：")
+            for idx, r in enumerate(risks, 1):
+                print(f"    {idx}. {r}")
 
         msg = AIMessage(
             content=(

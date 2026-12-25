@@ -176,6 +176,22 @@ def _get_type_template(problem_type: str) -> str:
 
 # ───────── 工具函数 ─────────
  
+def _short_url(url: str, max_len: int = 72) -> str:
+    u = (url or "").strip()
+    if len(u) <= max_len:
+        return u
+    return u[:max_len] + "..."
+
+
+def _short_err(exc: Exception) -> str:
+    name = type(exc).__name__
+    msg = str(exc).splitlines()[0].strip() if str(exc) else ""
+    m_code = re.search(r"'\d{3} [^']+'", msg)
+    if m_code:
+        return f"{name} ({m_code.group(0).strip(chr(39))})"
+    return f"{name}: {msg[:80]}" if msg else name
+
+
 def _dedup_queries(queries: List[str], history: Set[str]) -> List[str]:
     """去重 + 排除已搜索过的。"""
     seen: Set[str] = set()
@@ -318,11 +334,11 @@ async def _search_fetch_compress(
             results: List[SearchResult] = await searcher.search(query)
         except Exception as e:
             search_errors += 1
-            print(f"    [search] FAILED query='{query[:60]}': {type(e).__name__}: {e}")
+            print(f"    ⚠️ 搜索出错「{query[:50]}」：{_short_err(e)}")
             continue
         total_search_results += len(results)
         if not results:
-            print(f"    [search] 0 results for query='{query[:60]}'")
+            print(f"    · 查询「{query[:50]}」命中 0 条")
         for r in results[:per_query_results]:
             if len(candidate_items) >= max_docs:
                 break
@@ -331,13 +347,16 @@ async def _search_fetch_compress(
             seen_urls.add(r.url)
             candidate_items.append((r, query))
 
-    print(f"    [search] queries={len(queries)}, results={total_search_results}, "
-          f"candidates={len(candidate_items)}, errors={search_errors}")
+    print(
+        f"    🔎 多源搜索汇总：{len(queries)} 条查询 → 原始命中 {total_search_results} 条"
+        f" → 去重截断后入选 {len(candidate_items)}/{max_docs} 页"
+        + (f"（出错 {search_errors} 次）" if search_errors else "")
+    )
     for idx, (result, query) in enumerate(candidate_items[:6], 1):
-        title = (result.title or "").strip().replace("\n", " ")
+        title = (result.title or "无标题").strip().replace("\n", " ")
         print(
-            f"    [search-hit-{idx}] query='{query[:50]}' "
-            f"title='{title[:80]}' url='{(result.url or '')[:120]}'"
+            f"      [{idx}] {title[:55]}  |  {_short_url(result.url or '', 60)}"
+            f"  （词：{query[:30]}）"
         )
 
     if not candidate_items:
@@ -357,10 +376,10 @@ async def _search_fetch_compress(
                     return await fetcher.fetch(url)
             doc = await asyncio.wait_for(_call_fetch(), timeout=fetch_timeout_s)
         except asyncio.TimeoutError:
-            print(f"    [fetch] TIMEOUT({fetch_timeout_s}s) url='{url[:80]}'")
+            print(f"    ⚠️ 抓取超时（>{fetch_timeout_s:.0f}s）：{_short_url(url, 64)}")
             return None, None
         except Exception as e:
-            print(f"    [fetch] FAILED url='{url[:80]}': {type(e).__name__}: {e}")
+            print(f"    ⚠️ 抓取失败：{_short_url(url, 64)} → {_short_err(e)}")
             return None, None
 
         if doc is None:
@@ -391,9 +410,11 @@ async def _search_fetch_compress(
             t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
 
-    if failures > 0:
-        print(f"    [pipeline] {failures}/{len(candidate_items)} failed")
-    print(f"    [pipeline] docs={len(raw_docs)}, snippets={len(snippets)}")
+    print(
+        f"    📄 抓取与压缩流水线：成功抓回 {len(raw_docs)}/{len(candidate_items)} 页"
+        + (f"（失败 {failures} 页）" if failures else "")
+        + f" → Flash 压缩保留 {len(snippets)} 条有效片段"
+    )
 
     return raw_docs, queries, snippets
 
@@ -454,7 +475,6 @@ async def _generate_queries(
 
     try:
         resp = await flash_llm.ainvoke(prompt)
-        print(resp)
         lines = [ln.strip().lstrip("- ·•0123456789.)") for ln in str(resp.content).split("\n") if ln.strip()]
         # 剥掉 A/E/V 标签
         cleaned = []
@@ -466,11 +486,9 @@ async def _generate_queries(
         max_queries = int((task_packet or {}).get("budget", {}).get("max_queries", 5))
         queries = queries[:max_queries]
         if queries:
-            tag = "retry_query_gen" if retry_context else "query_gen"
-            print(f"  [{subtask['id']}] {tag}({problem_type}): {len(queries)} queries")
             return queries
     except Exception as e:
-        print(f"  [{subtask['id']}] query_gen failed: {e}")
+        print(f"  [{subtask['id']}] ⚠️ 查询生成失败，使用标题兜底：{_short_err(e)}")
 
     # 兜底
     return [subtask.get("title", question[:60])]
@@ -654,7 +672,8 @@ async def _verify_candidate_branch(
         flash_llm, question, branch_subtask, [candidate]
     )
     branch_queries = _dedup_strings(generated_queries)[: int(candidate_packet.get("budget", {}).get("max_queries", 4))]
-    print(f"    [{branch_subtask['id']}] branch_queries({candidate})={branch_queries}")
+    print(f"    🔍 独立核验分支 [{branch_subtask['id']}] 候选「{candidate}」")
+    print(f"       验证词（{len(branch_queries)} 条，不共享已见 URL）：{' ｜ '.join(branch_queries)}")
 
     # 候选分支不与其他候选共享 existing_urls，避免 URL 被先到先得地“抢走”。
     branch_docs, branch_used_qs, branch_snippets = await _search_fetch_compress(
@@ -675,14 +694,14 @@ async def _verify_candidate_branch(
     rejected = _dedup_strings(rejected)
     branch_sources = _dedup_strings([getattr(doc, "url", "") for doc in branch_docs if getattr(doc, "url", "")])
 
+    verdict_icon = "✅ 保留" if passed else "❌ 剔除"
     print(
-        f"    [{branch_subtask['id']}] branch_verdict candidate={candidate} "
-        f"passed={passed} rejected={rejected} docs={len(branch_docs)}"
+        f"       裁决 [{branch_subtask['id']}]：{verdict_icon}（核验抓回 {len(branch_docs)} 页）"
     )
     if analysis:
-        print(f"    [{branch_subtask['id']}] branch_analysis: {analysis}")
-    if discard_reason:
-        print(f"    [{branch_subtask['id']}] branch_discard_reason: {discard_reason}")
+        print(f"       依据：{analysis}")
+    if discard_reason and not passed:
+        print(f"       剔除原因：{discard_reason}")
 
     return {
         "candidate": candidate,
@@ -890,8 +909,6 @@ async def _process_one_subtask(
     }
 
     for attempt in range(max_retries + 1):
-        if attempt > 0:
-            print(f"  [{st_id}] === 自查重试 第{attempt}次 ===")
 
         latest_task_packet = build_task_packet(
             question=question,
@@ -907,9 +924,11 @@ async def _process_one_subtask(
             plan_guess_block = f"【规划阶段对本子任务的初步猜测（仅供参考，需搜索验证）】\n  {guess_answer}"
             memory_context = (plan_guess_block + "\n\n" + memory_context) if memory_context else plan_guess_block
         if attempt == 0:
-            print(f"  [{st_id}] task_packet constraints={latest_task_packet.get('constraints', [])}")
+            c_cnt = len(latest_task_packet.get("constraints", []) or [])
+            m_len = len(memory_context or "")
+            print(f"  🧰 工作台 TaskPacket：挂载约束 {c_cnt} 条｜前序记忆上下文 {m_len} 字")
             if latest_task_packet.get("instruction"):
-                print(f"  [{st_id}] task_packet instruction={latest_task_packet.get('instruction', '')}")
+                print(f"     执行指令：{latest_task_packet.get('instruction', '')}")
 
         if attempt == 0:
             # ── Step 1: 首次尝试，生成极简零散实体的纯 Anchor 查询 ──
@@ -918,15 +937,13 @@ async def _process_one_subtask(
                 brief=brief, task_packet=latest_task_packet, retry_context="",
             )
             raw_queries = _dedup_queries(raw_queries, {q.lower() for q in query_history})
-            print(f"  [{st_id}] generated_queries={len(raw_queries)}")
-            for i, q in enumerate(raw_queries, 1):
-                print(f"  [{st_id}]   gen_{i}: {q}")
-            
             final_queries = raw_queries
-            print(f"  [{st_id}] 首次尝试跳过 optimize，直接使用 {len(final_queries)} 条基准 query")
+            print(f"  📝 首轮查询（按 A/E/V 模板直搜，跳过 optimize｜共 {len(final_queries)} 条）：")
+            for i, q in enumerate(final_queries, 1):
+                print(f"     {i}. {q}")
         else:
             # ── Step 2: 重试时，强逼大模型阅读诊断记录并执行 reflect + expand ──
-            print(f"  [{st_id}] 重试触发：绕过 generate_queries，直接调用 optimize(带诊断诊断上下文) 进行泛化")
+            print(f"  🔁 触发局部重试（第 {attempt} 次）：读取失败诊断 → 执行 reflect_and_expand 泛化查询")
             
             st_title_temp = resolved_subtask.get("title", "")
             st_reason_temp = resolved_subtask.get("reason", "")
@@ -936,9 +953,9 @@ async def _process_one_subtask(
             final_queries = await _optimize_queries_for_subtask(
                 flash_llm, question, temp_subtask, key_entities, query_history
             )
-            print(f"  [{st_id}] optimized_queries={len(final_queries)}")
+            print(f"  📝 重试泛化查询（共 {len(final_queries)} 条）：")
             for i, q in enumerate(final_queries, 1):
-                print(f"  [{st_id}]   opt_{i}: {q}")
+                print(f"     {i}. {q}")
 
         # ── Step 3: Search → Fetch → Compress ──
         retrieval_budget = int(latest_task_packet.get("budget", {}).get("max_docs", 6))
@@ -956,21 +973,19 @@ async def _process_one_subtask(
                 existing_urls.add(d.url)
         all_used_queries.extend(used_qs)
         all_snippets.extend(new_snippets)
-        print(f"  [{st_id}] docs={len(new_docs)}, snippets={len(new_snippets)}")
-
         # ── Step 4: 提取结构化发现 ──
         result = await _extract_structured_findings(
             flash_llm, question, resolved_subtask, all_snippets, memory_context
         )
         candidates = result.get('candidates', [])
-        print(f"  [{st_id}] initial candidates: {candidates}")
-        print(f"  [{st_id}] confidence: {result.get('confidence', 0)}")
+        cands_str = "；".join(candidates) if candidates else "（空）"
+        print(f"  📌 初筛抽取候选：{cands_str}（置信度 {result.get('confidence', 0)}）")
         
         # ── Step 4.5: 融合规划猜测的 candidates ──
         if guess_answer and guess_answer not in candidates:
             candidates.append(guess_answer)
             result['candidates'] = candidates
-            print(f"  [{st_id}] 追加规划猜测候选: {guess_answer}")
+            print(f"  🔮 追加第 1 站规划猜测进候选池：{guess_answer}")
 
         # ── Step 5: 后置验证 Queries 路径 (双规核查) ──
         discard_reason = ""
@@ -1001,19 +1016,15 @@ async def _process_one_subtask(
                     existing_urls.add(d.url)
             all_used_queries.extend(branch_used_qs)
 
-            if branch_details:
-                print(f"  [{st_id}] candidate_branches={len(branch_details)}")
-                for detail in branch_details:
-                    print(
-                        f"  [{st_id}]   branch {detail.get('candidate')}: "
-                        f"passed={detail.get('passed_candidates', [])} "
-                        f"rejected={detail.get('rejected_candidates', [])}"
-                    )
-
-            print(f"  [{st_id}] 经二次交叉网搜校验保留下来的有效候选: {passed_cands}")
+            print(
+                f"  🛡️ 候选独立核验汇总（共 {len(branch_details)} 个分支）："
+                f"保留 {len(passed_cands)} 个"
+                + (f"｜剔除 {len(rejected_cands)} 个" if rejected_cands else "")
+            )
+            if passed_cands:
+                print(f"     ✅ 幸存候选：{'；'.join(passed_cands)}")
             if rejected_cands:
-                print(f"  [{st_id}] ⚠️ 被验证结果剔除的候选: {rejected_cands}")
-                print(f"  [{st_id}] 剔除原因: {discard_reason}")
+                print(f"     ❌ 剔除候选：{'；'.join(rejected_cands)}")
             
             # 回写清洗过的名单
             result["candidates"] = passed_cands
@@ -1034,11 +1045,11 @@ async def _process_one_subtask(
 
         # ── Step 6: 结果裁定与反思路径 (Reflect 准备下一次重试) ──
         if result.get("candidates"):
-            print(f"  [{st_id}] 验证幸存结束，已成功锁定事实答案。")
+            print(f"  ✓ [{st_id}] 已通过核验并锁定候选，退出局部重试。")
             break # 退出重试循环！此子任务盖棺定论！
         else:
             if attempt < max_retries:
-                print(f"  [{st_id}] 本轮宣告失败，启动 Reflect 反思重整评估...")
+                print(f"  ⚠️ [{st_id}] 候选为空，启动局部失败反思（failure_reflect）...")
                 reflection, tactic, suggested = await _failure_reflect_subtask(
                     flash_llm, question, resolved_subtask, raw_queries, result.get("evidence", []),
                     candidates, discard_reason
@@ -1046,11 +1057,16 @@ async def _process_one_subtask(
                 
                 # 为下一次 Optimize 重试阶段装配教训和锦囊
                 retry_parts = []
-                if reflection: retry_parts.append(f"【战术反思诊断】: {reflection}")
-                if tactic: retry_parts.append(f"【执行层指导令】: {tactic}")
-                if suggested: retry_parts.append(f"【建议突破查询】: {', '.join(suggested)}")
+                if reflection:
+                    retry_parts.append(f"【战术反思诊断】: {reflection}")
+                    print(f"     反思诊断：{reflection}")
+                if tactic:
+                    retry_parts.append(f"【执行层指导令】: {tactic}")
+                    print(f"     战术调整：{tactic}")
+                if suggested:
+                    retry_parts.append(f"【建议突破查询】: {', '.join(suggested)}")
+                    print(f"     建议突破词：{' ｜ '.join(suggested)}")
                 retry_context = "\n".join(retry_parts)
-                print(f"  [{st_id}] retry_context generated ({len(retry_context)} chars)")
         # 最后一次尝试若仍全军覆没 → 默认接受当前空弹匣结果
 
     # ── 记录到执行记忆 ──
@@ -1073,7 +1089,7 @@ async def _process_one_subtask(
             end_time=_time.time(),
         )
         memory.record_step(record)
-        print(f"  [{st_id}] 已记录到执行记忆 (success={record.success}, dur={record.duration_s:.1f}s)")
+        print(f"  💾 [{st_id}] 已写入执行记忆（成功={'是' if record.success else '否'}｜尝试 {record.attempt_count} 次｜耗时 {record.duration_s:.1f}s）")
 
     worker_artifact = {
         "status": "success" if result.get("candidates") else "failed",
@@ -1107,7 +1123,7 @@ def make_execute_subtasks_node(
     """
 
     async def execute_subtasks(state: DeepResearchState) -> DeepResearchState:
-        print("\n============ execute_subtasks 阶段 ============")
+        print("\n================ [第 3 站 · 分层执行与核验 execute_subtasks] ================")
 
         _flash = flash_llm or llm
         question: str = state.get("question", "")
@@ -1126,10 +1142,10 @@ def make_execute_subtasks_node(
         if raw_mem:
             memory = ExecutionMemory.from_dict(raw_mem)
             memory.iteration += 1
-            print(f"[execute_subtasks] 恢复执行记忆: {len(memory.steps)} 步骤, iter={memory.iteration}")
+            print(f"  恢复执行记忆：已有 {len(memory.steps)} 步记录（进入第 {memory.iteration + 1} 轮补查）")
         else:
             memory = ExecutionMemory()
-            print("[execute_subtasks] 初始化新的执行记忆")
+            print("  初始化全新执行记忆（第 1 轮）")
 
         # ── 获取子任务列表 ──
         subtasks: List[Dict] = state.get("subtasks", []) or []
@@ -1157,16 +1173,16 @@ def make_execute_subtasks_node(
         if not parallel_groups:
             parallel_groups = [[st["id"] for st in subtasks]]
 
-        print(f"[execute_subtasks] subtasks={len(subtasks)}, groups={len(parallel_groups)}, problem_type={brief.get('problem_type', 'unknown')}")
-        for gi, group in enumerate(parallel_groups):
-            print(f"  group_{gi}: {group}")
+        layers_str = " → ".join(f"[{' + '.join(g)}]" for g in parallel_groups)
+        print(f"  执行计划：共 {len(subtasks)} 个子任务，分 {len(parallel_groups)} 层：{layers_str}")
 
         all_new_docs: List[Document] = []
         all_used_queries: List[str] = []
 
         # ── 按层执行 ──
         for gi, group in enumerate(parallel_groups):
-            print(f"\n══ 执行并行组 {gi} / {len(parallel_groups)-1}: {group} ══")
+            mode_tag = "同层并行" if len(group) > 1 else "单任务"
+            print(f"\n  ══ 第 {gi + 1}/{len(parallel_groups)} 层（{mode_tag}）：{', '.join(group)} ══")
 
             # 构建子任务执行闭包
             async def _run_subtask(st_id: str, _gi: int = gi):
@@ -1181,7 +1197,7 @@ def make_execute_subtasks_node(
 
                 # 如果已有结果，跳过
                 if subtask_findings.get(st_id):
-                    print(f"  [{st_id}] 已有结果，跳过。")
+                    print(f"  ⏭️ [{st_id}] 成果本已有记录，增量跳过不重跑。")
                     return st_id, [], [], subtask_findings[st_id], task_packets.get(st_id, {}), worker_artifacts.get(st_id, {})
 
                 return await _process_one_subtask(
@@ -1225,25 +1241,8 @@ def make_execute_subtasks_node(
                     group_records=group_records,
                 )
                 memory.set_group_summary(gi, group_summary)
-                print(f"\n  ── 组 {gi} LLM 摘要 ──")
-                print(f"  {group_summary[:300]}")
-            else:
-                print(f"\n  ── 组 {gi} 无新记录（均已跳过或全部失败） ──")
-
-            # 打印各子任务推理链
-            print(f"\n  ── 组 {gi} 推理链明细 ──")
-            for st_id in group:
-                r = subtask_findings.get(st_id, {})
-                if isinstance(r, dict):
-                    cands = r.get('candidates', [])
-                    reasoning = r.get('reasoning_trace', '')
-                    best = cands[0] if cands else '(未确定)'
-                    print(f"  [{st_id}] → {best}")
-                    if reasoning:
-                        print(f"    推理: {reasoning[:200]}")
-                    ev = r.get('evidence', [])
-                    if ev:
-                        print(f"    证据: {'; '.join(ev[:2])}")
+                print(f"\n  📝 第 {gi + 1} 层压缩摘要（group_summary）：")
+                print(f"     {group_summary[:260]}")
 
         # ── 更新 query_history ──
         query_history.extend(all_used_queries)
@@ -1251,20 +1250,7 @@ def make_execute_subtasks_node(
 
         merged_docs = existing_docs + all_new_docs
 
-        # 打印汇总
-        print(f"\n[execute_subtasks] 完成！new_docs={len(all_new_docs)}, total_docs={len(merged_docs)}")
-        print(f"[execute_subtasks] subtask_findings:")
-        for st_id, result in subtask_findings.items():
-            if isinstance(result, dict):
-                cands = result.get('candidates', [])
-                best = cands[0] if cands else '(无答案)'
-                reasoning = result.get('reasoning_trace', '')
-                print(f"  [{st_id}] best={best[:80]} cands={cands} conf={result.get('confidence', 0)}")
-                if reasoning:
-                    print(f"    reasoning: {reasoning[:150]}")
-            else:
-                print(f"  [{st_id}] {str(result)[:100]}...")
-
+        print(f"\n  ✓ 第 3 站本轮执行完成：本轮新抓 {len(all_new_docs)} 篇，累计 {len(merged_docs)} 篇去重文档。")
         # ── 打印执行记忆状态 ──
         memory.print_summary()
 

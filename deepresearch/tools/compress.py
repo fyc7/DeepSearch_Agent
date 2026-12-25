@@ -74,8 +74,9 @@ async def compress_doc(
         url = doc.url or ""
         return f"{title}\nURL: {url}\n{result}"
     except asyncio.TimeoutError:
-        print(f"    [compress] TIMEOUT({timeout_s}s) url='{(doc.url or '')[:80]}'")
+        print(f"    ⚠️ 压缩超时（>{timeout_s:.0f}s）：{(doc.url or '')[:64]}")
         return None
     except Exception as e:
-        print(f"    [compress] FAILED: {type(e).__name__}: {e}")
+        first_line = str(e).splitlines()[0][:80] if str(e) else ""
+        print(f"    ⚠️ 压缩失败：{type(e).__name__}: {first_line}")
         return None
