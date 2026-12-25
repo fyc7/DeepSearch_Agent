@@ -18,7 +18,7 @@ START -> parse_claims -> review_plan -> execute_subtasks -> finalize -> replan
 ## 1. 当前已接入主流程的核心能力
 
 - **子任务 DAG 拆解（`parse_claims`）**：生成研究简报（含 `problem_type`、`hard_constraints`、`key_entities`、`done_criteria`）及 2~5 个子任务（附 `guess_answer` 初步猜测），按 `depends_on` 拓扑排序计算 `parallel_groups`；搜索词延迟到执行阶段再生成。
-- **执行前计划审查（`review_plan`）**：使用 **Plus 主模型** 识别风险、补齐遗漏约束并生成 `subtask_guidance`；随后对全部候选硬约束执行 **3 轮原题字面溯源内检循环** 并打上 4 档标签（`确信 / 大概率 / 不确定 / 无依据`），仅保留 `大概率` 及以上约束进入下游。
+- **执行前计划审查（`review_plan`）**：识别风险、补充遗漏的 `missing_constraints`，决定并行策略（`keep` 或 `serialize`），并为每个子任务产出 `subtask_guidance`（指令、关注点、局部约束、工具白名单、预算档位）。
 - **显式任务包与执行记忆（`context_manager.py` / `memory.py`）**：为每个子任务构建裁剪后的 `TaskPacket`；每步记录 `StepRecord`，每并行组结束后用轻量模型生成 `group_summary` 压缩推理链。
 - **分层并行执行与失败反思重试（`execute_subtasks`）**：同层 `asyncio.gather` 并行；首次尝试直接按题型 A/E/V 模板生成查询（跳过 `query_optimize`），仅在候选为空或全部被核验淘汰时，经失败反思后再走 `_reflect_and_expand` 泛化重试（默认 `max_retries=1`）。
 - **原子级检索-抓取-压缩流水线**：多源并发检索、URL 归一化去重与轮询交错合并；网页抓完即刻并发进入 `compress_doc` 提取相关要点（网络 I/O 与 LLM I/O 重叠）。
@@ -35,7 +35,7 @@ START -> parse_claims -> review_plan -> execute_subtasks -> finalize -> replan
 | 节点 | 文件 | 实际使用的模型/逻辑 | 核心输入 → 输出 |
 |---|---|---|---|
 | `parse_claims` | [parse_claims.py](deepresearch/nodes/parse_claims.py) | 主模型 `llm`（默认 `qwen3.5-plus`） | 问题 + 匹配的 `plan_tips` → `research_brief`、`subtasks`（`queries=[]`）、`parallel_groups` |
-| `review_plan` | [review_plan.py](deepresearch/nodes/review_plan.py) | 主模型 `llm`（Plus） | 简报 + DAG → 计划审查 + **3 轮原题字面溯源内检与置信度打标**（仅保留 `大概率` 及以上）+ `group_strategy` |
+| `review_plan` | [review_plan.py](deepresearch/nodes/review_plan.py) | `flash_llm or llm` | 简报 + DAG → 补齐 `hard_constraints`、确定 `group_strategy`、产出 `plan_review` |
 | `execute_subtasks` | [execute_subtasks.py](deepresearch/nodes/execute_subtasks.py) | `flash_llm or llm` | `parallel_groups` + `plan_review` + 历史记忆 → `subtask_findings`、`documents`、`execution_memory`、`task_packets`、`worker_artifacts` |
 | `finalize` | [finalize.py](deepresearch/nodes/finalize.py) | `flash_llm`（见 `graph.py`） | 执行记忆 + `subtask_findings` + 文档轻量索引 → `final_answer`、`needs_followup`、`research_gaps`、`queries`、`iteration+1` |
 | `replan` | [replan.py](deepresearch/nodes/replan.py) | 纯程序规则（无 LLM） | `research_gaps` + `queries` → 追加增量补查子任务、重算 `parallel_groups` |
@@ -125,7 +125,7 @@ DEEPRESEARCH_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 DEEPRESEARCH_TEMPERATURE=0.2
 ENABLE_THINKING=false
 
-# 轻量模型（execute_subtasks / finalize）
+# 轻量模型（review_plan / execute_subtasks / finalize）
 FLASH_MODEL=qwen-flash
 FLASH_TEMPERATURE=0.2
 
@@ -184,7 +184,7 @@ python deepresearch/tools/fetch_tool.py
 | [deepresearch/schemas.py](deepresearch/schemas.py) | `SearchResult` / `Document` / `SubtaskResult` 数据模型 |
 | [deepresearch/config.py](deepresearch/config.py) | LLM/Flash 配置加载与实例创建 |
 | [deepresearch/nodes/parse_claims.py](deepresearch/nodes/parse_claims.py) | 子任务 DAG 拆解与拓扑分层 |
-| [deepresearch/nodes/review_plan.py](deepresearch/nodes/review_plan.py) | 执行前计划审查（Plus 模型）+ 约束三轮原题溯源内检与分级过滤 |
+| [deepresearch/nodes/review_plan.py](deepresearch/nodes/review_plan.py) | 执行前计划审查、补约束与策略控制 |
 | [deepresearch/nodes/execute_subtasks.py](deepresearch/nodes/execute_subtasks.py) | 分层执行、检索抓取压缩流水线、候选独立核验与局部重试 |
 | [deepresearch/nodes/finalize.py](deepresearch/nodes/finalize.py) | 汇总推理、最终回答与补查决策 |
 | [deepresearch/nodes/replan.py](deepresearch/nodes/replan.py) | 增量补查子任务生成与重分组（纯规则） |
