@@ -363,11 +363,21 @@ async def _search_fetch_compress(
         return [], queries, []
 
 
-    # ── Fetch → Compress 流水线 ──
+    # ── Fetch → Compress 流水线（含空壳补强与搜索引擎摘要兜底）──
     fetch_timeout_s = 45.0
 
-    async def _fetch_then_compress(url: str, query: str):
-        """原子级流水线：fetch → compress"""
+    def _clean_search_snippet(raw_snippet: str) -> str:
+        return re.sub(r"^\[[a-zA-Z0-9_-]+\]\s*", "", (raw_snippet or "").strip()).strip()
+
+    async def _fetch_then_compress(result: SearchResult, query: str):
+        """原子级流水线：fetch → (空壳补全 / 失败摘要兜底) → compress"""
+        url = (result.url or "").strip()
+        sr_title = (result.title or "").strip().replace("\n", " ")
+        sr_snippet = _clean_search_snippet(result.snippet or "")
+        doc: Document | None = None
+        used_snippet_fallback = False
+        err_label = ""
+
         try:
             async def _call_fetch():
                 try:
@@ -376,27 +386,51 @@ async def _search_fetch_compress(
                     return await fetcher.fetch(url)
             doc = await asyncio.wait_for(_call_fetch(), timeout=fetch_timeout_s)
         except asyncio.TimeoutError:
+            err_label = f"超时 >{fetch_timeout_s:.0f}s"
             print(f"    ⚠️ 抓取超时（>{fetch_timeout_s:.0f}s）：{_short_url(url, 64)}")
-            return None, None
         except Exception as e:
-            print(f"    ⚠️ 抓取失败：{_short_url(url, 64)} → {_short_err(e)}")
-            return None, None
+            err_label = _short_err(e)
+            print(f"    ⚠️ 抓取失败：{_short_url(url, 64)} → {err_label}")
 
+        # 1) 抓取失败/超时：若搜索引擎自带实质摘要，用标题+摘要兜底，不白扔高价值线索
         if doc is None:
-            return None, None
+            if len(sr_snippet) >= 25:
+                used_snippet_fallback = True
+                doc = Document(
+                    url=url,
+                    title=sr_title or url,
+                    content=f"【搜索摘要兜底（原页抓取失败：{err_label}）】\n标题：{sr_title}\n摘要：{sr_snippet}",
+                )
+                print(f"      ↪ 启用搜索摘要兜底（{len(sr_snippet)} 字）：{sr_title[:45]}")
+            else:
+                return None, None, False
+        else:
+            # 2) JS 空壳/超短页补强：正文过短时拼入搜索引擎索引的标题与摘要
+            body = (doc.content or "").strip()
+            if len(body) < 180 and (sr_title or len(sr_snippet) >= 20):
+                used_snippet_fallback = True
+                enriched = (
+                    f"【搜索索引标题与摘要补全（原页正文仅 {len(body)} 字，疑为 JS 动态页）】\n"
+                    f"标题：{sr_title}\n摘要：{sr_snippet}\n\n【网页抓取正文】\n{body}"
+                ).strip()
+                doc = Document(url=doc.url, title=sr_title or doc.title, content=enriched)
+                print(f"      ↪ 检测到短空壳页（{len(body)} 字），已拼入搜索标题与摘要补全：{sr_title[:45]}")
 
         # 紧跟 fetch，立刻压缩
         snippet = await compress_doc(flash_llm, question, subtask, doc)
-        return doc, snippet
+        return doc, snippet, used_snippet_fallback
 
     raw_docs: List[Document] = []
     snippets: List[str] = []
     failures = 0
-    tasks = [asyncio.create_task(_fetch_then_compress(result.url, q)) for result, q in candidate_items]
+    fallback_hits = 0
+    tasks = [asyncio.create_task(_fetch_then_compress(result, q)) for result, q in candidate_items]
     for fut in asyncio.as_completed(tasks):
-        doc, snippet = await fut
+        doc, snippet, used_fb = await fut
         if doc is not None:
             raw_docs.append(doc)
+            if used_fb:
+                fallback_hits += 1
             if snippet:
                 snippets.append(snippet)
         else:
@@ -411,7 +445,8 @@ async def _search_fetch_compress(
     await asyncio.gather(*tasks, return_exceptions=True)
 
     print(
-        f"    📄 抓取与压缩流水线：成功抓回 {len(raw_docs)}/{len(candidate_items)} 页"
+        f"    📄 抓取与压缩流水线：成功取得 {len(raw_docs)}/{len(candidate_items)} 页"
+        + (f"（含摘要补全/兜底 {fallback_hits} 页）" if fallback_hits else "")
         + (f"（失败 {failures} 页）" if failures else "")
         + f" → Flash 压缩保留 {len(snippets)} 条有效片段"
     )
@@ -869,7 +904,7 @@ async def _process_one_subtask(
     
     st_id = subtask["id"]
     
-    # ── 预处理 title/reason：用前序 candidates 替换 [STx] 占位符 ──
+    # ── 预处理 title/reason：用前序全部幸存 candidates（最多 6 个）替换 [STx] 占位符，避免只传第 1 名丢失其余候选 ──
     resolved_subtask = dict(subtask)
     st_title = resolved_subtask.get("title", "")
     st_reason = resolved_subtask.get("reason", "")
@@ -880,11 +915,18 @@ async def _process_one_subtask(
             r = prev_results.get(dep_id)
             if not isinstance(r, dict):
                 continue
-            best = (r.get("candidates") or [""])[0]
-            if best and best not in _invalid:
+            valid_cands = _dedup_strings([
+                str(c).strip() for c in (r.get("candidates") or [])
+                if str(c).strip() and str(c).strip() not in _invalid
+            ])[:6]
+            if valid_cands:
+                if len(valid_cands) == 1:
+                    rep = valid_cands[0]
+                else:
+                    rep = "「" + " / ".join(valid_cands) + "」"
                 pattern = rf'\[?{dep_id}\]?|[（\(]?{dep_id}[）\)]?'
-                st_title = re.sub(pattern, best, st_title, flags=re.IGNORECASE)
-                st_reason = re.sub(pattern, best, st_reason, flags=re.IGNORECASE)
+                st_title = re.sub(pattern, rep, st_title, flags=re.IGNORECASE)
+                st_reason = re.sub(pattern, rep, st_reason, flags=re.IGNORECASE)
     resolved_subtask["title"] = st_title
     resolved_subtask["reason"] = st_reason
     

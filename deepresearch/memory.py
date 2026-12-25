@@ -173,9 +173,10 @@ class ExecutionMemory:
                 continue
             
             line = f"  [{rec.step_id}] {rec.title}"
-            line += f"\n    → 结论: {rec.best_answer or '(未确定)'}"
             if len(rec.candidates) > 1:
-                line += f" （其他候选: {', '.join(rec.candidates[1:])}）"
+                line += f"\n    → 幸存候选（共 {len(rec.candidates)} 个，并列有效）: {', '.join(rec.candidates[:6])}"
+            else:
+                line += f"\n    → 结论: {rec.best_answer or '(未确定)'}"
             if rec.evidence:
                 line += f"\n    证据: {'; '.join(rec.evidence[:3])}"
             if rec.reasoning_trace:
@@ -196,7 +197,10 @@ class ExecutionMemory:
             rec = self.steps.get(sid)
             if not rec:
                 continue
-            answer = rec.best_answer or '(未确定)'
+            if len(rec.candidates) > 1:
+                answer = " / ".join(rec.candidates[:6])
+            else:
+                answer = rec.best_answer or '(未确定)'
             status = "✓" if rec.success else "✗"
             other_parts.append(f"  [{rec.step_id}] {status} {rec.title}: {answer}")
         
@@ -277,8 +281,11 @@ class ExecutionMemory:
             rec = self.steps.get(sid)
             if rec:
                 status = "✅" if rec.success else "❌"
-                ans = rec.best_answer or "(未锁定)"
-                print(f"    {status} [{rec.step_id}] {ans[:90]}（置信度 {rec.confidence:.2f}｜耗时 {rec.duration_s:.1f}s）")
+                if len(rec.candidates) > 1:
+                    ans = " / ".join(rec.candidates[:6])
+                else:
+                    ans = rec.best_answer or "(未锁定)"
+                print(f"    {status} [{rec.step_id}] {ans[:110]}（置信度 {rec.confidence:.2f}｜耗时 {rec.duration_s:.1f}s）")
         for gi, summary in sorted(self.group_summaries.items()):
             short_s = summary if len(summary) <= 130 else summary[:130] + "..."
             print(f"    📝 第 {gi + 1} 层摘要：{short_s}")
@@ -321,7 +328,10 @@ async def generate_group_summary(
     for rec in group_records:
         status = "✓" if rec.success else "✗"
         part = f"[{rec.step_id}] {status} {rec.title}"
-        part += f"\n  结论: {rec.best_answer or '(未确定)'}"
+        if len(rec.candidates) > 1:
+            part += f"\n  全部幸存候选（并列有效，勿只保留第 1 个）: {', '.join(rec.candidates[:6])}"
+        else:
+            part += f"\n  结论: {rec.best_answer or '(未确定)'}"
         if rec.evidence:
             part += f"\n  证据: {'; '.join(rec.evidence[:3])}"
         if rec.reasoning_trace:
