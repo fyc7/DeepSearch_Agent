@@ -654,10 +654,16 @@ async def _verify_and_filter_candidates(
         rejected = [str(x).strip() for x in obj.get("rejected_candidates", [])]
         reason = str(obj.get("discard_reason", ""))
         
-        # 兜底：只允许留下曾在原来 candidates 里的，以免发散产生臆想实体
-        final_passed = [c for c in passed if any(c in orig or orig in c for orig in candidates)]
-        if passed and not final_passed: 
-            final_passed = passed # 若严格子串挂了，宽松保留
+        # 兜底：只允许留下与原候选对应（含附加 [别名：...] 扩展）的结果，以免发散产生臆想实体
+        def _matches_orig(cand_out: str, orig: str) -> bool:
+            if cand_out in orig or orig in cand_out:
+                return True
+            core_orig = re.split(r"[（(\[【：:]", orig)[0].strip()
+            return bool(core_orig and len(core_orig) >= 2 and core_orig in cand_out)
+
+        final_passed = [c for c in passed if any(_matches_orig(c, orig) for orig in candidates)]
+        if passed and not final_passed:
+            final_passed = passed  # 若严格匹配挂了，宽松保留
             
         return final_passed, rejected, reason, analysis
     except Exception as e:
@@ -858,11 +864,14 @@ async def _verify_candidates_in_isolation(
 async def _failure_reflect_subtask(
     flash_llm, question: str, subtask: Dict,
     used_queries: List[str], evidence: List[str],
-    candidates: List[str], discard_reason: str
+    candidates: List[str], discard_reason: str,
+    known_facts_context: str = "",
 ) -> Tuple[str, str, List[str]]:
     ev_str = "\n".join(f"- {e}" for e in evidence[:10]) or "（无实质证据抽回）"
+    facts_str = (known_facts_context or "").strip()[:1500] or "（无前序已确认事实）"
     prompt = FAILURE_REFLECT_PROMPT.format(
         subtask_title=subtask.get("title", ""),
+        known_facts=facts_str,
         used_queries=", ".join(used_queries) if used_queries else "（无）",
         evidence=ev_str,
         candidates=", ".join(candidates) if candidates else "（在抽取环节就空手而归）",
@@ -905,14 +914,17 @@ async def _process_one_subtask(
     
     st_id = subtask["id"]
     
-    # ── 预处理 title/reason：用前序全部幸存 candidates（最多 6 个）替换 [STx] 占位符，避免只传第 1 名丢失其余候选 ──
+    # ── 预处理 title/reason：扫描全部已完成的前序步骤（不仅限 depends_on），用全部幸存候选替换 [STx] 占位符 ──
+    # 防止规划漏标依赖（如 ST4 标题写了 ST2 却只标 depends_on=['ST3']）导致 ST2 原样残留在标题与搜索词中
     resolved_subtask = dict(subtask)
     st_title = resolved_subtask.get("title", "")
     st_reason = resolved_subtask.get("reason", "")
-    deps = resolved_subtask.get("depends_on", [])
     _invalid = {"未找到相关文档。", "提取失败。", "未执行。", "未生成有效查询。"}
-    if deps and prev_results:
-        for dep_id in deps:
+    if prev_results:
+        # 按 ID 长度降序，避免 ST10 被 ST1 误匹配
+        for dep_id in sorted(prev_results.keys(), key=len, reverse=True):
+            if dep_id == st_id:
+                continue
             r = prev_results.get(dep_id)
             if not isinstance(r, dict):
                 continue
@@ -925,9 +937,10 @@ async def _process_one_subtask(
                     rep = valid_cands[0]
                 else:
                     rep = "「" + " / ".join(valid_cands) + "」"
-                pattern = rf'\[?{dep_id}\]?|[（\(]?{dep_id}[）\)]?'
-                st_title = re.sub(pattern, rep, st_title, flags=re.IGNORECASE)
-                st_reason = re.sub(pattern, rep, st_reason, flags=re.IGNORECASE)
+                escaped = re.escape(dep_id)
+                pattern = rf"(?<![A-Za-z0-9_])(?:\[{escaped}\]|[（(]{escaped}[）)]|{escaped})(?![A-Za-z0-9_])"
+                st_title = re.sub(pattern, lambda _m, _r=rep: _r, st_title, flags=re.IGNORECASE)
+                st_reason = re.sub(pattern, lambda _m, _r=rep: _r, st_reason, flags=re.IGNORECASE)
     resolved_subtask["title"] = st_title
     resolved_subtask["reason"] = st_reason
     
@@ -941,6 +954,7 @@ async def _process_one_subtask(
     all_used_queries: List[str] = []
     all_snippets: List[str] = []
     retry_context: str = ""  # 上轮 self_check 的诊断经验
+    last_suggested_queries: List[str] = []  # 上轮 failure_reflect 提出的精准突破查询（如反向别名查询）
     latest_task_packet: Dict[str, Any] = {}
     result: Dict = {
         "sub_query": resolved_subtask.get("title", ""),
@@ -1001,9 +1015,12 @@ async def _process_one_subtask(
             enriched_reason = f"{st_reason_temp}\n\n【⚠️本次为重试，必须吸取上轮失败教训】：\n{retry_context}"
             temp_subtask = {**resolved_subtask, "reason": enriched_reason, "queries": raw_queries}
             
-            final_queries = await _optimize_queries_for_subtask(
+            expanded_queries = await _optimize_queries_for_subtask(
                 flash_llm, question, temp_subtask, key_entities, query_history
             )
+            # 优先保留 failure_reflect 生成的精准突破词（例如反向别名查询），再补足泛化查询，并剔除任何残余 STx 占位词
+            merged_retry_qs = _dedup_queries(last_suggested_queries + expanded_queries, {q.lower() for q in query_history})
+            final_queries = [q for q in merged_retry_qs if not re.search(r"\bST\d+\b", q)][:5] or merged_retry_qs[:5]
             print(f"  📝 重试泛化查询（共 {len(final_queries)} 条）：")
             for i, q in enumerate(final_queries, 1):
                 print(f"     {i}. {q}")
@@ -1101,10 +1118,23 @@ async def _process_one_subtask(
         else:
             if attempt < max_retries:
                 print(f"  ⚠️ [{st_id}] 候选为空，启动局部失败反思（failure_reflect）...")
+                # 传入全部已确认前序事实，彻底根治反思失忆把“腾讯”瞎改成“Garena”
+                known_summary_lines = []
+                for prev_id, prev_r in prev_results.items():
+                    if prev_id == st_id or not isinstance(prev_r, dict):
+                        continue
+                    prev_cands = [str(c).strip() for c in (prev_r.get("candidates") or []) if str(c).strip()][:6]
+                    if prev_cands:
+                        known_summary_lines.append(f"[{prev_id}] {' / '.join(prev_cands)}")
+                known_ctx = "\n".join(known_summary_lines)
+                if memory_context:
+                    known_ctx = (known_ctx + "\n\n" + memory_context[:1000]).strip()
+
                 reflection, tactic, suggested = await _failure_reflect_subtask(
                     flash_llm, question, resolved_subtask, raw_queries, result.get("evidence", []),
-                    candidates, discard_reason
+                    candidates, discard_reason, known_facts_context=known_ctx
                 )
+                last_suggested_queries = [q for q in (suggested or []) if not re.search(r"\bST\d+\b", q)]
                 
                 # 为下一次 Optimize 重试阶段装配教训和锦囊
                 retry_parts = []
