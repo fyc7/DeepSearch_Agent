@@ -139,15 +139,28 @@ def make_finalize_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
             if memory_context:
                 findings_text = memory_context + "\n\n" + findings_text
 
+        hard_constraints = [str(x).strip() for x in (brief.get("hard_constraints", []) or []) if str(x).strip()]
+        hard_constraints_text = (
+            "\n".join(f"{i}. {c}" for i, c in enumerate(hard_constraints, 1))
+            if hard_constraints else "（未提供独立全局约束清单，请直接以原始问题所有条件为准）"
+        )
+
         # 有 subtask_findings 时只附轻量索引，否则灌全文
         if subtask_findings:
             sources_text = _format_sources_index(docs)
             sources_label = "文档引用索引"
-            print(f"  上下文输入：执行记忆 {len(memory_context)} 字 + 结构化发现 {len(subtask_findings)} 项 + 轻量文档索引 {len(docs)} 篇（不重灌正文）")
+            print(
+                f"  上下文输入：全局硬约束 {len(hard_constraints)} 条（总验收清单）"
+                f" + 执行记忆 {len(memory_context)} 字 + 结构化发现 {len(subtask_findings)} 项"
+                f" + 轻量文档索引 {len(docs)} 篇（不重灌正文）"
+            )
         else:
             sources_text = _format_sources_full(docs)
             sources_label = "原始证据包"
-            print(f"  上下文输入：无子任务发现，回退使用原始证据包 {len(docs)} 篇")
+            print(
+                f"  上下文输入：全局硬约束 {len(hard_constraints)} 条（总验收清单）"
+                f" + 原始证据包 {len(docs)} 篇"
+            )
 
         if verbose:
             print(f"[finalize] findings_text_len={len(findings_text)}, sources_text_len={len(sources_text)}")
@@ -158,6 +171,7 @@ def make_finalize_node(llm) -> Callable[[DeepResearchState], DeepResearchState]:
 
         prompt = FINALIZE_PROMPT.format(
             question=question,
+            hard_constraints_text=hard_constraints_text,
             gaps_json=json.dumps(gaps, ensure_ascii=False),
             findings_text=findings_text,
             sources_label=sources_label,

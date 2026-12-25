@@ -924,11 +924,19 @@ async def _process_one_subtask(
             plan_guess_block = f"【规划阶段对本子任务的初步猜测（仅供参考，需搜索验证）】\n  {guess_answer}"
             memory_context = (plan_guess_block + "\n\n" + memory_context) if memory_context else plan_guess_block
         if attempt == 0:
-            c_cnt = len(latest_task_packet.get("constraints", []) or [])
+            local_cs = latest_task_packet.get("constraints", []) or []
+            global_cnt = int(latest_task_packet.get("global_constraints_count", 0))
             m_len = len(memory_context or "")
-            print(f"  🧰 工作台 TaskPacket：挂载约束 {c_cnt} 条｜前序记忆上下文 {m_len} 字")
+            print(
+                f"  🧰 工作台 TaskPacket：本步专属评判标准 {len(local_cs)} 条"
+                f"（全局 {global_cnt} 条留给第 4 站总验收）｜前序记忆上下文 {m_len} 字"
+            )
             if latest_task_packet.get("instruction"):
                 print(f"     执行指令：{latest_task_packet.get('instruction', '')}")
+            if local_cs:
+                print("     本步专属评分表：")
+                for idx, lc in enumerate(local_cs, 1):
+                    print(f"       {idx}. {lc}")
 
         if attempt == 0:
             # ── Step 1: 首次尝试，生成极简零散实体的纯 Anchor 查询 ──

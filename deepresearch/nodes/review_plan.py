@@ -145,6 +145,16 @@ def make_review_plan_node(llm) -> Callable[[DeepResearchState], DeepResearchStat
             print("  主要风险提示：")
             for idx, r in enumerate(risks, 1):
                 print(f"    {idx}. {r}")
+        guidance_items = plan_review.get("subtask_guidance", []) or []
+        if guidance_items:
+            print("  各子任务专属评判标准（按步分卷，全局约束留给第 4 站总验收）：")
+            for item in guidance_items:
+                if not isinstance(item, dict):
+                    continue
+                sid = str(item.get("id", "")).strip()
+                lcs = [str(x).strip() for x in (item.get("local_constraints", []) or []) if str(x).strip()]
+                lc_str = "；".join(lcs) if lcs else "（无额外局部标准，按子任务目标核验）"
+                print(f"    • [{sid}] {lc_str}")
 
         msg = AIMessage(
             content=(

@@ -11,6 +11,9 @@ finalize_prompt: |
     ✅对例："实体B 最新角色" （通过独立查询拆分问题）
 
   问题：{question}
+  全局硬约束总验收清单（必须逐条核验最终答案是否全部满足）：
+  {hard_constraints_text}
+
   已知缺口：{gaps_json}
 
   {findings_text}
