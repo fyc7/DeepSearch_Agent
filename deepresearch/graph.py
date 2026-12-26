@@ -24,6 +24,19 @@ from deepresearch.nodes.finalize import make_finalize_node
 from deepresearch.nodes.replan import make_replan_node
 
 
+def _route_start(state: DeepResearchState) -> str:
+    # 第 4 站已保存终审结论和下一轮查询，恢复时先由第 5 站决定是否补查。
+    stage = state.get("resume_stage", "")
+    if (
+        state.get("resumed_from_checkpoint")
+        and not state.get("resume_rerun_from")
+        and stage.startswith("04_")
+        and stage.endswith("_after_finalize")
+    ):
+        return "replan"
+    return "parse_claims"
+
+
 def _route_after_replan(state: DeepResearchState) -> str:
     it = int(state.get("iteration", 0))
     max_it = int(state.get("max_iterations", 4))
@@ -44,7 +57,10 @@ def build_deepresearch_graph(llm, searcher, fetcher, flash_llm=None):
     g.add_node("replan", make_replan_node())
 
     # START -> parse_claims -> review_plan -> execute_subtasks -> finalize -> replan
-    g.add_edge(START, "parse_claims")
+    g.add_conditional_edges(START, _route_start, {
+        "parse_claims": "parse_claims",
+        "replan": "replan",
+    })
     g.add_edge("parse_claims", "review_plan")
     g.add_edge("review_plan", "execute_subtasks")
     g.add_edge("execute_subtasks", "finalize")

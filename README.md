@@ -165,6 +165,9 @@ JINA_TOKEN_BUDGET=50000
 # 单题评测（默认运行 run_one_eval.py 内置验证题）
 python run_one_eval.py
 
+# 实时监控与重复评测（从项目根目录启动，使用当前 Python 环境）
+python -m monitor
+
 # 启动 AgentScope Runtime 服务（可选）
 python app.py
 
@@ -172,6 +175,19 @@ python app.py
 python deepresearch/tools/search_tool.py
 python deepresearch/tools/fetch_tool.py
 ```
+
+打开 [本机监控页](http://127.0.0.1:18765/)。仅打开页面不会启动评测。运行或使用日志问答会调用已配置的服务。
+
+| 操作 | 起点 | 结果 |
+|---|---|---|
+| 从头重跑 | 在“重跑次数”填入 1–100 的整数 | 按当前配置依次执行内置题，每次从拆题开始，单独写入日志和断点 |
+| 断点续跑 | 选择历史记录和已保存的步骤，默认选最新可用断点 | 沿用该步及之前的结果，向后执行一次。尚未保存的并行层会重新执行 |
+| 停止整批 | 当前监控页启动的批次 | 停止本次执行，取消剩余次数，保留已写好的断点 |
+
+记录默认存放在仓库上一级的 `runs/`。每次运行对应 `<运行名>.log`、`<运行名>.meta.json` 和 `checkpoints/<运行名>/`。可用 `DEEPRESEARCH_RUNS_DIR` 指定目录，用 `MONITOR_PORT` 设置端口。请避免将记录和密钥提交到 Git。
+
+评测进程异常退出时，本批后续运行会取消。正常退出仅表示执行完成，答案仍需对照证据核查。改过上游步骤时，选择改动前的断点或从头重跑，避免沿用旧结果。
+
 
 ---
 

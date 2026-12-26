@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -81,6 +82,20 @@ def _deserialize_documents(raw_docs: List[Dict[str, Any]]) -> List[Document]:
     return out
 
 
+def _write_atomic(path: Path, content: str) -> None:
+    # 同目录写完、关闭后再替换，进程被停止时旧存档仍可读取。
+    tmp = tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        mode="w", encoding="utf-8",
+    )
+    try:
+        with tmp:
+            tmp.write(content)
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
 def save_checkpoint(stage_label: str, state: Dict[str, Any], quiet: bool = False) -> Optional[Path]:
     """将当前 DeepResearchState 快照写入 JSON 断点文件。"""
     ckpt_dir = get_checkpoint_dir()
@@ -104,12 +119,10 @@ def save_checkpoint(stage_label: str, state: Dict[str, Any], quiet: bool = False
 
     path = ckpt_dir / f"{safe_label}.json"
     try:
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        content = json.dumps(payload, ensure_ascii=False, indent=2)
+        _write_atomic(path, content)
         # 同步更新 latest.json，方便随时续跑最新断点
-        (ckpt_dir / "latest.json").write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _write_atomic(ckpt_dir / "latest.json", content)
         if not quiet:
             print(f"  💽 断点已存档：{path.name}（已完成 {len(payload['_meta']['completed_subtasks'])} 步｜{payload['_meta']['documents_count']} 篇文档）")
         return path
@@ -206,6 +219,7 @@ def load_checkpoint(ckpt_path: str | Path, rerun_from: Optional[str] = None) -> 
     question = str(state.get("question", "")).strip()
     state["messages"] = [HumanMessage(content=question)] if question else []
     state["resumed_from_checkpoint"] = str(path)
+    state["resume_stage"] = str((raw.get("_meta") or {}).get("stage", ""))
 
     rf = (rerun_from or "").strip()
     state["resume_rerun_from"] = rf

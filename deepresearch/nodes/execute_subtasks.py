@@ -1230,8 +1230,9 @@ def make_execute_subtasks_node(
         raw_mem = state.get("execution_memory") or {}
         if raw_mem:
             memory = ExecutionMemory.from_dict(raw_mem)
-            memory.iteration += 1
-            print(f"  恢复执行记忆：已有 {len(memory.steps)} 步记录（进入第 {memory.iteration + 1} 轮补查）")
+            # 仅终审推进轮次，同一轮内恢复分层断点不应额外计一次补查。
+            memory.iteration = int(state.get("iteration", 0))
+            print(f"  恢复执行记忆：已有 {len(memory.steps)} 步记录（第 {memory.iteration + 1} 轮）")
         else:
             memory = ExecutionMemory()
             print("  初始化全新执行记忆（第 1 轮）")
