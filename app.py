@@ -5,7 +5,7 @@ from typing import AsyncIterator, List
 
 from agentscope_runtime.engine import AgentApp
 from agentscope_runtime.engine.schemas.agent_schemas import AgentRequest
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
@@ -51,6 +51,17 @@ async def initialize(self):
     self.graph = graph_builder.compile(checkpointer=short_term_memory, store=long_term_memory)
 
 
+def _extract_final_message(result_state: dict) -> BaseMessage:
+    """优先读取 finalize 写入的 final_answer，避免误取 replan 追加的流程消息。"""
+    final_answer = str((result_state or {}).get("final_answer") or "").strip()
+    if final_answer:
+        return AIMessage(content=final_answer)
+    messages = (result_state or {}).get("messages") or []
+    if messages:
+        return messages[-1]
+    return AIMessage(content="（未生成最终答案）")
+
+
 @agent_app.query(framework="langgraph")
 async def query_func(
     self,
@@ -73,8 +84,8 @@ async def query_func(
         config=config,
     )
 
-    # 最后一条消息就是 finalize 写入的最终回答
-    final_msg = result_state["messages"][-1]
+    # 优先返回 finalize 写入的 final_answer，防止被 replan 追加到 messages 末尾的日志覆盖
+    final_msg = _extract_final_message(result_state)
     yield final_msg, True
 
 
